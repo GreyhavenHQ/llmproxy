@@ -97,9 +97,8 @@ func openStore(cfg config.Config) (*store.Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	if err := st.Init(ctx); err != nil {
+	// No deadline: a migration such as the usage rollup backfill can run for minutes.
+	if err := st.Init(context.Background()); err != nil {
 		st.Close()
 		return nil, err
 	}
