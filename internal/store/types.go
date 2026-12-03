@@ -304,7 +304,7 @@ type ErrorSeriesRow struct {
 }
 
 // DurationBands is the number of fixed time-to-outcome bands; see
-// durationBandsSQL for the boundaries.
+// durationBandBounds for the boundaries.
 const DurationBands = 7
 
 // ErrorBreakdownRow is one cell of the errors aggregate: the filter window

@@ -136,6 +136,19 @@ var bucketGranularities = map[string]bool{"hour": true, "day": true, "week": tru
 // the browser to draw tens of thousands of bars.
 const maxBuckets = 1000
 
+// storeGranularity is the rollup granularity a series bucket is summed from:
+// weeks are built from days, which never straddle a week boundary.
+func storeGranularity(bucket string) store.Granularity {
+	switch bucket {
+	case "hour":
+		return store.GranularityHour
+	case "month":
+		return store.GranularityMonth
+	default:
+		return store.GranularityDay
+	}
+}
+
 // truncateBucket snaps t down to the start of its bucket. Weeks start Monday.
 func truncateBucket(t time.Time, granularity string) time.Time {
 	t = t.UTC()
@@ -169,8 +182,11 @@ func nextBucket(t time.Time, granularity string) time.Time {
 // parseBucketKey turns a store bucket key back into its UTC start time.
 func parseBucketKey(key string) (time.Time, bool) {
 	layout := "2006-01-02"
-	if len(key) > 10 {
+	switch len(key) {
+	case 13:
 		layout = "2006-01-02T15"
+	case 7:
+		layout = "2006-01"
 	}
 	t, err := time.Parse(layout, key)
 	if err != nil {
@@ -216,13 +232,13 @@ func (s *Server) handleUsageSeries(w http.ResponseWriter, r *http.Request, filte
 		return
 	}
 	filter.Since, filter.Until = since, until
-	rows, err := s.store.UsageSeries(r.Context(), filter, granularity == "hour")
+	rows, err := s.store.UsageSeries(r.Context(), filter, storeGranularity(granularity))
 	if err != nil {
 		internalErr(w, "failed to summarise usage")
 		return
 	}
 
-	// Roll the store's hour/day rows up into the requested granularity.
+	// Roll the store's rows up into the requested granularity.
 	byStart := make(map[time.Time]*seriesBucket, len(rows))
 	var earliest time.Time
 	for _, row := range rows {

@@ -181,6 +181,22 @@ An upstream that never reports `cached_tokens` shows no cached quantity.
 Absence means "not reported", never "free", for the same reason unpriced is
 not zero.
 
+### Usage aggregates read rollups the database maintains
+
+Every usage summary, series and dashboard reads hourly, daily and monthly
+rollup tables instead of rescanning events. A window is split into the
+coarsest buckets that fit, with finer buckets and then raw events at its
+edges, so any window, calendar-aligned or not, returns exactly what a scan of
+the raw events would, and a five-year view reads a few thousand rows.
+
+Database triggers maintain the rollups in the transaction that records each
+event. Every writer therefore keeps them current, an older replica during a
+rolling deploy included, and they cannot disagree with the events they sum.
+Raw events remain the record: the request log and the performance view read
+them, and nothing is deleted. Maintaining the rollups in application code
+would miss writes from replicas that predate them; refreshing them on a
+schedule would make the dashboards lag the request log.
+
 ### The schema is content-free by construction
 
 This is the hard privacy guarantee: **no prompt, completion, embedding input

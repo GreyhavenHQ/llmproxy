@@ -17,6 +17,9 @@ import (
 type Store struct {
 	db      *sql.DB
 	dialect string // "sqlite" | "postgres"
+	// rawAggregates computes usage aggregates from raw events, bypassing the
+	// rollups; tests compare the two paths.
+	rawAggregates bool
 }
 
 func Open(databaseURL string) (*Store, error) {
