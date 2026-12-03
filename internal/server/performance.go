@@ -10,8 +10,12 @@ import (
 	"github.com/greyhavenhq/llmproxy/internal/store"
 )
 
-// performanceEventCap bounds the rows one /stats/performance call loads.
-var performanceEventCap = 500000
+// performanceEventCap bounds the raw events one /stats/performance call reads
+// for peak concurrency. A window holding more requests shows no peak.
+var performanceEventCap = 200000
+
+// latencyMetrics are the histogram metrics, named as the response fields.
+var latencyMetrics = []string{"duration_ms", "ttft_ms", "tokens_per_second"}
 
 // figure is the mean, p50 and p95 of one measure; nil when nothing qualified.
 type figure struct {
@@ -20,27 +24,87 @@ type figure struct {
 	P95  *float64 `json:"p95"`
 }
 
-// percentile picks the nearest-rank value from sorted, non-empty values.
-func percentile(sorted []float64, p float64) float64 {
-	rank := int(math.Ceil(p / 100 * float64(len(sorted))))
-	if rank < 1 {
-		rank = 1
-	}
-	return sorted[rank-1]
+type binStats struct {
+	samples int64
+	total   float64
 }
 
-func newFigure(values []float64) figure {
-	if len(values) == 0 {
+// histogram is one latency metric in 3% bins, keyed by bin index.
+type histogram map[int64]*binStats
+
+func (h histogram) add(bin, samples int64, total float64) {
+	b := h[bin]
+	if b == nil {
+		b = &binStats{}
+		h[bin] = b
+	}
+	b.samples += samples
+	b.total += total
+}
+
+// figure reads the mean exactly from the sums, and each percentile as the
+// mean of the nearest-rank sample's bin: exact for a bin of one sample, and
+// within the 3% bin width otherwise.
+func (h histogram) figure() figure {
+	bins := make([]int64, 0, len(h))
+	var n int64
+	var sum float64
+	for bin, b := range h {
+		bins = append(bins, bin)
+		n += b.samples
+		sum += b.total
+	}
+	if n == 0 {
 		return figure{}
 	}
-	sorted := append([]float64(nil), values...)
-	sort.Float64s(sorted)
-	var sum float64
-	for _, v := range sorted {
-		sum += v
+	sort.Slice(bins, func(i, j int) bool { return bins[i] < bins[j] })
+	at := func(p float64) float64 {
+		rank := max(int64(math.Ceil(p/100*float64(n))), 1)
+		var seen int64
+		for _, bin := range bins {
+			seen += h[bin].samples
+			if seen >= rank {
+				return h[bin].total / float64(h[bin].samples)
+			}
+		}
+		return h[bins[len(bins)-1]].total / float64(h[bins[len(bins)-1]].samples)
 	}
-	mean, p50, p95 := sum/float64(len(sorted)), percentile(sorted, 50), percentile(sorted, 95)
+	mean, p50, p95 := sum/float64(n), at(50), at(95)
 	return figure{Mean: &mean, P50: &p50, P95: &p95}
+}
+
+// perfStats is the request count and latency histograms of one slice.
+type perfStats struct {
+	requests int64
+	latency  map[string]histogram
+}
+
+func newPerfStats() *perfStats {
+	p := &perfStats{latency: make(map[string]histogram, len(latencyMetrics))}
+	for _, m := range latencyMetrics {
+		p.latency[m] = histogram{}
+	}
+	return p
+}
+
+func (p *perfStats) addLatency(b store.LatencyBin) {
+	if h, ok := p.latency[b.Metric]; ok {
+		h.add(b.Bin, b.Samples, b.Total)
+	}
+}
+
+// view reports requests (every request) and measured (the ok, uncancelled
+// ones behind the latency figures).
+func (p *perfStats) view() map[string]any {
+	var measured int64
+	for _, b := range p.latency["duration_ms"] {
+		measured += b.samples
+	}
+	view := map[string]any{"requests": p.requests, "measured": measured}
+	for _, m := range latencyMetrics {
+		view[m] = p.latency[m].figure()
+	}
+	return view
 }
 
 type interval struct{ start, end time.Time }
@@ -108,45 +172,13 @@ func concurrency(segs []segment, from, to time.Time) (float64, int) {
 	return float64(busy) / float64(to.Sub(from)), peak
 }
 
-// perfSamples collects the latency measures of the requests that qualify:
-// ok and not cancelled.
-type perfSamples struct {
-	requests                 int64
-	measured                 int64
-	duration, ttft, tokensPS []float64
-}
-
-func (p *perfSamples) add(ev store.PerformanceEvent) {
-	p.requests++
-	if ev.Outcome != "ok" || ev.Cancelled {
-		return
-	}
-	p.measured++
-	p.duration = append(p.duration, float64(ev.DurationMs))
-	if !ev.TTFTMs.Valid {
-		return
-	}
-	p.ttft = append(p.ttft, float64(ev.TTFTMs.Int64))
-	generating := ev.DurationMs - ev.TTFTMs.Int64
-	if ev.Streamed && ev.OutputTokens.Valid && generating > 0 {
-		p.tokensPS = append(p.tokensPS, ev.OutputTokens.Float64/(float64(generating)/1000))
-	}
-}
-
-func (p *perfSamples) view() map[string]any {
-	return map[string]any{
-		"requests":          p.requests,
-		"measured":          p.measured,
-		"duration_ms":       newFigure(p.duration),
-		"ttft_ms":           newFigure(p.ttft),
-		"tokens_per_second": newFigure(p.tokensPS),
-	}
-}
-
 // handleStatsPerformance answers the performance view: latency, time to first
-// token, output speed and concurrency under the shared stats filters. Latency
-// figures land in the bucket where the request ended; concurrency splits a
-// request across the buckets it spans.
+// token, output speed and concurrency under the shared stats filters, read
+// from the rollups. Latency figures land in the bucket where the request
+// ended. Average concurrency credits each request's time to the bucket it
+// happened in; peak concurrency needs every request's span, so it is read
+// from raw events and left out when the window holds more than
+// performanceEventCap requests.
 func (s *Server) handleStatsPerformance(w http.ResponseWriter, r *http.Request, auth *Auth) {
 	filter, ok := s.statsFilter(w, r)
 	if !ok {
@@ -160,43 +192,57 @@ func (s *Server) handleStatsPerformance(w http.ResponseWriter, r *http.Request, 
 		writeProxyError(w, apierr.New(400, "invalid_bucket", "bucket must be hour, day, week or month"))
 		return
 	}
-	events, tooMany, err := s.store.PerformanceEvents(r.Context(), filter, performanceEventCap)
+	data, err := s.store.Performance(r.Context(), filter, storeGranularity(granularity))
 	if err != nil {
 		internalErr(w, "failed to read performance data")
 		return
 	}
-	if tooMany {
-		writeProxyError(w, apierr.Newf(400, "range_too_large",
-			"this range holds more than %d requests; narrow it", performanceEventCap))
-		return
-	}
 
-	var summary perfSamples
-	byStart := make(map[time.Time]*perfSamples)
-	type modelKey struct{ provider, alias string }
-	byModel := make(map[modelKey]*perfSamples)
-	spans := make([]interval, 0, len(events))
+	summary := newPerfStats()
+	byStart := make(map[time.Time]*perfStats)
+	statsAt := func(at time.Time) *perfStats {
+		if byStart[at] == nil {
+			byStart[at] = newPerfStats()
+		}
+		return byStart[at]
+	}
+	busyMs := make(map[time.Time]float64)
 	var earliest time.Time
-	for _, ev := range events {
-		end, err := time.Parse(storeTimeLayout, ev.TS)
-		if err != nil {
+	for _, b := range data.Buckets {
+		at, ok := parseBucketKey(b.Bucket)
+		if !ok {
 			continue
 		}
-		if earliest.IsZero() || end.Before(earliest) {
-			earliest = end
+		if earliest.IsZero() || at.Before(earliest) {
+			earliest = at
 		}
-		spans = append(spans, interval{end.Add(-time.Duration(ev.DurationMs) * time.Millisecond), end})
-		summary.add(ev)
-		start := truncateBucket(end, granularity)
-		if byStart[start] == nil {
-			byStart[start] = &perfSamples{}
+		start := truncateBucket(at, granularity)
+		statsAt(start).requests += b.Requests
+		summary.requests += b.Requests
+		busyMs[start] += float64(b.DurationMs - b.BusyBeforeMs)
+		busyMs[truncateBucket(at.Add(-time.Nanosecond), granularity)] += float64(b.BusyBeforeMs)
+	}
+	for _, b := range data.BucketLatency {
+		at, ok := parseBucketKey(b.Key)
+		if !ok {
+			continue
 		}
-		byStart[start].add(ev)
-		key := modelKey{ev.Provider, ev.Alias}
-		if byModel[key] == nil {
-			byModel[key] = &perfSamples{}
+		statsAt(truncateBucket(at, granularity)).addLatency(b)
+		summary.addLatency(b)
+	}
+	type modelKey struct{ provider, alias string }
+	byModel := make(map[modelKey]*perfStats)
+	modelAt := func(k modelKey) *perfStats {
+		if byModel[k] == nil {
+			byModel[k] = newPerfStats()
 		}
-		byModel[key].add(ev)
+		return byModel[k]
+	}
+	for _, m := range data.Models {
+		modelAt(modelKey{m.Provider, m.Alias}).requests += m.Requests
+	}
+	for _, b := range data.ModelLatency {
+		modelAt(modelKey{b.Key, b.Alias}).addLatency(b)
 	}
 
 	first, last, perr := seriesBounds(filter.Since, filter.Until, earliest, granularity)
@@ -204,7 +250,29 @@ func (s *Server) handleStatsPerformance(w http.ResponseWriter, r *http.Request, 
 		writeProxyError(w, perr)
 		return
 	}
-	segs := concurrencySegments(spans)
+
+	var segs []segment
+	peakKnown := false
+	if summary.requests <= int64(performanceEventCap) {
+		spans, tooMany, err := s.store.PerformanceSpans(r.Context(), filter, performanceEventCap)
+		if err != nil {
+			internalErr(w, "failed to read performance data")
+			return
+		}
+		if !tooMany {
+			intervals := make([]interval, 0, len(spans))
+			for _, sp := range spans {
+				end, err := time.Parse(storeTimeLayout, sp.TS)
+				if err != nil {
+					continue
+				}
+				intervals = append(intervals, interval{end.Add(-time.Duration(sp.DurationMs) * time.Millisecond), end})
+			}
+			segs = concurrencySegments(intervals)
+			peakKnown = true
+		}
+	}
+
 	now := time.Now().UTC()
 	var busy, elapsed float64
 	peak := 0
@@ -220,17 +288,23 @@ func (s *Server) handleStatsPerformance(w http.ResponseWriter, r *http.Request, 
 		if end.After(now) {
 			end = now
 		}
-		avg, bucketPeak := concurrency(segs, at, end)
-		if end.After(at) {
-			busy += avg * float64(end.Sub(at))
-			elapsed += float64(end.Sub(at))
+		avg := 0.0
+		if span := float64(end.Sub(at).Milliseconds()); span > 0 {
+			avg = busyMs[at] / span
+			busy += busyMs[at]
+			elapsed += span
 		}
-		peak = max(peak, bucketPeak)
-		samples := byStart[at]
-		if samples == nil {
-			samples = &perfSamples{}
+		var bucketPeak any
+		if peakKnown {
+			_, p := concurrency(segs, at, end)
+			peak = max(peak, p)
+			bucketPeak = p
 		}
-		view := samples.view()
+		stats := byStart[at]
+		if stats == nil {
+			stats = newPerfStats()
+		}
+		view := stats.view()
 		view["start"] = at.Format(time.RFC3339)
 		view["concurrency"] = map[string]any{"average": avg, "peak": bucketPeak}
 		series = append(series, view)
@@ -241,11 +315,15 @@ func (s *Server) handleStatsPerformance(w http.ResponseWriter, r *http.Request, 
 	if elapsed > 0 {
 		average = busy / elapsed
 	}
-	summaryView["concurrency"] = map[string]any{"average": average, "peak": peak}
+	var summaryPeak any
+	if peakKnown {
+		summaryPeak = peak
+	}
+	summaryView["concurrency"] = map[string]any{"average": average, "peak": summaryPeak}
 
 	models := make([]map[string]any, 0, len(byModel))
-	for key, samples := range byModel {
-		view := samples.view()
+	for key, stats := range byModel {
+		view := stats.view()
 		view["provider"] = key.provider
 		view["model"] = key.alias
 		models = append(models, view)

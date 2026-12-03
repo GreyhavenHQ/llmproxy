@@ -96,14 +96,31 @@ func (s *Store) ListQuantities(ctx context.Context, usageEventID string) ([]Usag
 // second ordering key keeps paging stable when several events share a
 // timestamp.
 func (s *Store) ListRequests(ctx context.Context, f UsageFilter, limit, offset int) ([]RequestLogRow, error) {
-	where, args := usageWhere(f)
 	// The provider join must be aliased `p`, as usageWhere's provider clause
 	// expects; the principal join takes `pp`.
+	where, args := usageWhere(f)
+	source := `usage_event e`
+	if !s.rawAggregates && (f.hasDimensions() || offset >= seekOffsetThreshold) {
+		ranges, within, err := s.seekRequests(ctx, f, limit, offset)
+		if err != nil || len(ranges) == 0 {
+			return nil, err
+		}
+		// One branch per range, so each reads its range off the timestamp
+		// index; a single OR of ranges is not planned as index bounds.
+		dims, dimArgs := usageWhere(f.dimensions())
+		branches := make([]string, len(ranges))
+		args = nil
+		for i, r := range ranges {
+			branches[i] = `SELECT e.* FROM usage_event e` + providerJoin + dims + ` AND e.ts >= ? AND e.ts < ?`
+			args = append(append(args, dimArgs...), r.from.Format(TimeFormat), r.to.Format(TimeFormat))
+		}
+		source, where, offset = "("+strings.Join(branches, "\nUNION ALL\n")+") e", "", within
+	}
 	rows, err := s.db.QueryContext(ctx, s.q(`
 		SELECT e.id, e.ts, COALESCE(pp.name, e.principal_id), `+providerNameSQL+`, e.alias, e.endpoint,
 			e.client, e.tags, e.api_key_id, COALESCE(k.label, ''), COALESCE(k.key_suffix, ''), e.outcome,
 			e.error_kind, e.status_code, e.streamed, e.cancelled, e.cost, e.unpriced, e.duration_ms, e.ttft_ms, e.failed_over
-		FROM usage_event e
+		FROM `+source+`
 			LEFT JOIN principal pp ON e.principal_id = pp.id
 			LEFT JOIN provider p ON e.provider_id = p.id
 			LEFT JOIN api_key k ON e.api_key_id = k.id`+where+`
@@ -165,7 +182,7 @@ func (s *Store) ListRequests(ctx context.Context, f UsageFilter, limit, offset i
 
 // CountRequests is the size of the filtered set, for the pager.
 func (s *Store) CountRequests(ctx context.Context, f UsageFilter) (int64, error) {
-	from, args, err := s.aggregateFrom(f, GranularityMonth, false, providerJoin)
+	from, args, err := s.aggregateFrom(f, GranularityMonth, eventRows, providerJoin)
 	if err != nil {
 		return 0, err
 	}
@@ -187,7 +204,7 @@ func (s *Store) RequestFacets(ctx context.Context, since, until string) (Request
 	var out RequestFacets
 
 	strs := func(joins, query string) ([]string, error) {
-		from, args, err := s.aggregateFrom(window, GranularityMonth, false, joins)
+		from, args, err := s.aggregateFrom(window, GranularityMonth, eventRows, joins)
 		if err != nil {
 			return nil, err
 		}
@@ -252,7 +269,7 @@ func (s *Store) RequestFacets(ctx context.Context, since, until string) (Request
 
 	// Keys are the API keys that actually appear in the window; relay tokens
 	// share the column but match no api_key row, so they drop out here.
-	from, args, err := s.aggregateFrom(window, GranularityMonth, false,
+	from, args, err := s.aggregateFrom(window, GranularityMonth, eventRows,
 		` JOIN api_key k ON e.api_key_id = k.id LEFT JOIN principal pp ON k.principal_id = pp.id`)
 	if err != nil {
 		return out, err
@@ -421,8 +438,8 @@ const providerJoin = ` LEFT JOIN provider p ON e.provider_id = p.id`
 
 // aggregateFrom builds "source joins WHERE filters" for an aggregate over the
 // window of f, in rollup shape (see usageSource), with the arguments in order.
-func (s *Store) aggregateFrom(f UsageFilter, coarsest Granularity, quantities bool, joins string) (string, []any, error) {
-	src, args, err := s.usageSource(f, coarsest, quantities)
+func (s *Store) aggregateFrom(f UsageFilter, coarsest Granularity, kind rollupKind, joins string) (string, []any, error) {
+	src, args, err := s.usageSource(f, coarsest, kind)
 	if err != nil {
 		return "", nil, err
 	}
@@ -434,7 +451,7 @@ func (s *Store) aggregateFrom(f UsageFilter, coarsest Granularity, quantities bo
 // Empty principalID/since/until disable the corresponding filter.
 func (s *Store) UsageSummary(ctx context.Context, principalID, since, until string) ([]UsageSummaryRow, error) {
 	f := UsageFilter{PrincipalID: principalID, Since: since, Until: until}
-	from, args, err := s.aggregateFrom(f, GranularityMonth, false, "")
+	from, args, err := s.aggregateFrom(f, GranularityMonth, eventRows, "")
 	if err != nil {
 		return nil, err
 	}
@@ -460,7 +477,7 @@ func (s *Store) UsageSummary(ctx context.Context, principalID, since, until stri
 		return nil, err
 	}
 
-	from, args, err = s.aggregateFrom(f, GranularityMonth, true, "")
+	from, args, err = s.aggregateFrom(f, GranularityMonth, quantityRows, "")
 	if err != nil {
 		return nil, err
 	}
@@ -509,7 +526,7 @@ func (s *Store) UsageBreakdown(ctx context.Context, f UsageFilter) ([]UsageBreak
 	const dims = `e.principal_id, ` + providerNameSQL + `, e.alias, e.endpoint, e.client, e.tags`
 	const keep = completedSQL + ` AND e.alias <> ''`
 
-	from, args, err := s.aggregateFrom(f, GranularityMonth, false, providerJoin)
+	from, args, err := s.aggregateFrom(f, GranularityMonth, eventRows, providerJoin)
 	if err != nil {
 		return nil, err
 	}
@@ -535,7 +552,7 @@ func (s *Store) UsageBreakdown(ctx context.Context, f UsageFilter) ([]UsageBreak
 		return nil, err
 	}
 
-	from, args, err = s.aggregateFrom(f, GranularityMonth, true, providerJoin)
+	from, args, err = s.aggregateFrom(f, GranularityMonth, quantityRows, providerJoin)
 	if err != nil {
 		return nil, err
 	}
@@ -582,7 +599,7 @@ func (s *Store) UsageSeries(ctx context.Context, f UsageFilter, g Granularity) (
 
 	// A cancelled request is its own outcome, so the three counts partition
 	// the total exactly.
-	from, args, err := s.aggregateFrom(f, g, false, providerJoin)
+	from, args, err := s.aggregateFrom(f, g, eventRows, providerJoin)
 	if err != nil {
 		return nil, err
 	}
@@ -612,7 +629,7 @@ func (s *Store) UsageSeries(ctx context.Context, f UsageFilter, g Granularity) (
 		return nil, err
 	}
 
-	from, args, err = s.aggregateFrom(f, g, true, providerJoin)
+	from, args, err = s.aggregateFrom(f, g, quantityRows, providerJoin)
 	if err != nil {
 		return nil, err
 	}

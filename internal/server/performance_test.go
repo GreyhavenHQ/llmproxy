@@ -110,13 +110,23 @@ func TestStatsPerformance(t *testing.T) {
 	}
 }
 
-func TestStatsPerformanceRefusesOverCap(t *testing.T) {
+// Over the cap, the peak is left out rather than the whole view refused: the
+// rest comes from the rollups at any range.
+func TestStatsPerformanceOmitsPeakOverCap(t *testing.T) {
 	e := newEnv(t)
 	seedPerformance(t, e)
 	defer server.SetPerformanceEventCap(3)()
 	resp, data := e.request(t, "GET", "/stats/performance"+perfWindow, e.memberKey, nil)
-	if resp.StatusCode != 400 || errorCode(t, data) != "range_too_large" {
-		t.Fatalf("over cap = %d %s, want 400 range_too_large", resp.StatusCode, data)
+	if resp.StatusCode != 200 {
+		t.Fatalf("over cap = %d %s, want 200", resp.StatusCode, data)
+	}
+	summary := decode(t, data)["summary"].(map[string]any)
+	conc := summary["concurrency"].(map[string]any)
+	if conc["peak"] != nil {
+		t.Fatalf("peak over cap = %v, want null", conc["peak"])
+	}
+	if got := figureOf(t, summary, "duration_ms"); got != [3]any{2075.0, 1300.0, 4000.0} {
+		t.Fatalf("summary duration over cap = %v", got)
 	}
 }
 

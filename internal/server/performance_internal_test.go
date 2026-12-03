@@ -5,27 +5,29 @@ import (
 	"time"
 )
 
-func TestPercentileNearestRank(t *testing.T) {
-	values := []float64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
-	if got := percentile(values, 50); got != 5 {
-		t.Fatalf("p50 = %v, want 5", got)
+func TestHistogramFigure(t *testing.T) {
+	h := histogram{}
+	for v := 1; v <= 10; v++ {
+		h.add(int64(v), 1, float64(v))
 	}
-	if got := percentile(values, 95); got != 10 {
-		t.Fatalf("p95 = %v, want 10", got)
+	f := h.figure()
+	if *f.Mean != 5.5 || *f.P50 != 5 || *f.P95 != 10 {
+		t.Fatalf("figure = %v/%v/%v, want 5.5/5/10", *f.Mean, *f.P50, *f.P95)
 	}
-	if got := percentile([]float64{42}, 95); got != 42 {
-		t.Fatalf("p95 of one value = %v, want 42", got)
+
+	// A bin of several samples reads as their mean.
+	shared := histogram{}
+	shared.add(7, 2, 3.0+3.2)
+	f = shared.figure()
+	if *f.P50 != 3.1 || *f.P95 != 3.1 || *f.Mean != 3.1 {
+		t.Fatalf("shared bin = %v/%v/%v, want 3.1", *f.Mean, *f.P50, *f.P95)
 	}
 }
 
 func TestFigureEmptyIsNull(t *testing.T) {
-	f := newFigure(nil)
+	f := histogram{}.figure()
 	if f.Mean != nil || f.P50 != nil || f.P95 != nil {
 		t.Fatalf("empty figure = %+v, want all nil", f)
-	}
-	f = newFigure([]float64{3, 1, 2})
-	if *f.Mean != 2 || *f.P50 != 2 || *f.P95 != 3 {
-		t.Fatalf("figure = %v/%v/%v, want 2/2/3", *f.Mean, *f.P50, *f.P95)
 	}
 }
 

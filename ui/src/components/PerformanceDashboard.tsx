@@ -254,7 +254,11 @@ export function PerformanceDashboard() {
             <StatTile
               label="Concurrent requests, average"
               value={level(summary.concurrency.average)}
-              secondary={`peak ${formatNumber(summary.concurrency.peak)}`}
+              secondary={
+                summary.concurrency.peak === null
+                  ? undefined
+                  : `peak ${formatNumber(summary.concurrency.peak)}`
+              }
               hint={`${formatNumber(summary.requests)} requests`}
             />
           </div>
@@ -274,7 +278,11 @@ export function PerformanceDashboard() {
             <Card>
               <CardHeader>
                 <CardTitle className="font-serif">Concurrent requests</CardTitle>
-                <CardDescription>Requests in flight at the same time.</CardDescription>
+                <CardDescription>
+                  Requests in flight at the same time.
+                  {summary.concurrency.peak === null &&
+                    ' The peak is shown for ranges of up to 200,000 requests.'}
+                </CardDescription>
               </CardHeader>
               <CardContent>
                 <LineChart points={concurrencyPoints} series={CONCURRENCY} format={level} />

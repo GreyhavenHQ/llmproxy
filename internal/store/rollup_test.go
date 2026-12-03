@@ -184,6 +184,11 @@ func aggregates(t *testing.T, st *Store, f UsageFilter) map[string]any {
 		must("series/"+string(g), series, err)
 		errSeries, err := st.ErrorSeries(ctx, f, g)
 		must("errors/"+string(g), errSeries, err)
+		perf, err := st.Performance(ctx, f, g)
+		if err == nil {
+			sortPerformance(perf)
+		}
+		must("performance/"+string(g), perf, err)
 	}
 	errs, err := st.ErrorBreakdown(ctx, f)
 	sort.Slice(errs, func(i, j int) bool {
@@ -194,11 +199,32 @@ func aggregates(t *testing.T, st *Store, f UsageFilter) map[string]any {
 	must("error breakdown", errs, err)
 	count, err := st.CountRequests(ctx, f)
 	must("count", count, err)
+	pages := [][2]int64{{50, 0}, {7, 1}, {7, count / 2}, {7, count - 1}, {7, count}, {1, count + 3}}
+	for _, p := range pages {
+		if p[1] < 0 {
+			continue
+		}
+		page, err := st.ListRequests(ctx, f, int(p[0]), int(p[1]))
+		must(fmt.Sprintf("requests/%d/%d", p[0], p[1]), page, err)
+	}
 	if f.dimensions().isZero() {
 		facets, err := st.RequestFacets(ctx, f.Since, f.Until)
 		must("facets", facets, err)
 	}
 	return out
+}
+
+func sortPerformance(p *Performance) {
+	sort.Slice(p.Buckets, func(i, j int) bool { return p.Buckets[i].Bucket < p.Buckets[j].Bucket })
+	sort.Slice(p.Models, func(i, j int) bool {
+		return p.Models[i].Provider+"|"+p.Models[i].Alias < p.Models[j].Provider+"|"+p.Models[j].Alias
+	})
+	for _, bins := range [][]LatencyBin{p.BucketLatency, p.ModelLatency} {
+		sort.Slice(bins, func(i, j int) bool {
+			return fmt.Sprint(bins[i].Key, bins[i].Alias, bins[i].Metric, bins[i].Bin) <
+				fmt.Sprint(bins[j].Key, bins[j].Alias, bins[j].Metric, bins[j].Bin)
+		})
+	}
 }
 
 func (f UsageFilter) isZero() bool { return reflect.DeepEqual(f, UsageFilter{}) }
@@ -251,10 +277,13 @@ func approxEqual(a, b reflect.Value) bool {
 	}
 }
 
-// assertRollupsMatchRaw checks every aggregate, over windows that exercise
-// each tier and edge, against the same query computed from raw events.
-func assertRollupsMatchRaw(t *testing.T, st *Store) {
+// assertRollupsMatchRaw checks every aggregate against the same query
+// computed from raw events: over all time and a window spanning every tier,
+// and when thorough, over windows exercising each edge and under every filter.
+func assertRollupsMatchRaw(t *testing.T, st *Store, thorough bool) {
 	t.Helper()
+	defer func(old int) { seekOffsetThreshold = old }(seekOffsetThreshold)
+	seekOffsetThreshold = 0
 	windows := [][2]string{
 		{"", ""},
 		{"2026-01-01T00:00:00.000000Z", "2026-04-01T00:00:00.000000Z"},
@@ -282,11 +311,17 @@ func assertRollupsMatchRaw(t *testing.T, st *Store) {
 	}
 	// Every window unfiltered, and every filter over the window that spans
 	// all four tiers.
-	var cases []UsageFilter
-	for _, w := range windows {
-		cases = append(cases, UsageFilter{Since: w[0], Until: w[1]})
+	cases := []UsageFilter{{}, {Since: windows[2][0], Until: windows[2][1]}}
+	if thorough {
+		cases = nil
+		for _, w := range windows {
+			cases = append(cases, UsageFilter{Since: w[0], Until: w[1]})
+		}
 	}
 	for _, f := range filters[1:] {
+		if !thorough {
+			break
+		}
 		f.Since, f.Until = windows[2][0], windows[2][1]
 		cases = append(cases, f)
 	}
@@ -314,7 +349,7 @@ func TestRollupsMatchRawAggregates(t *testing.T) {
 			if err := st.db.QueryRow(`SELECT count(*) FROM usage_rollup`).Scan(&n); err != nil || n == 0 {
 				t.Fatalf("rollup rows = %d, %v: the triggers wrote nothing", n, err)
 			}
-			assertRollupsMatchRaw(t, st)
+			assertRollupsMatchRaw(t, st, true)
 		})
 	}
 }
@@ -380,7 +415,7 @@ func TestRollupMigrationCatchesUpConcurrentWrites(t *testing.T) {
 			}
 			// Triggers are live again; later writes land too.
 			seedUsage(t, st, rng, 40, at.Add(time.Hour), 48*time.Hour)
-			assertRollupsMatchRaw(t, st)
+			assertRollupsMatchRaw(t, st, false)
 		})
 	}
 }
@@ -431,7 +466,48 @@ func TestRollupUpsertKeepsNullCostAndNewestTimestamp(t *testing.T) {
 					t.Errorf("unpriced errors row = %+v", r)
 				}
 			}
-			assertRollupsMatchRaw(t, st)
+			assertRollupsMatchRaw(t, st, false)
+		})
+	}
+}
+
+// A request that ends just after a boundary is credited back to the bucket
+// it started in, at every granularity that boundary closes.
+func TestRollupBusyBeforeCrossesBoundaries(t *testing.T) {
+	ctx := context.Background()
+	for name, st := range rollupStores(t) {
+		t.Run(name, func(t *testing.T) {
+			for _, ts := range []string{
+				"2026-01-15T10:00:30.000000Z", // crosses an hour
+				"2026-01-16T00:00:30.000000Z", // crosses an hour and a day
+				"2026-02-01T00:00:30.000000Z", // crosses an hour, a day and a month
+				"2026-01-15T12:30:00.000000Z", // crosses nothing
+			} {
+				ev := &UsageEvent{TS: ts, PrincipalID: "alice", APIKeyID: "key-1", ProviderID: "gone",
+					Alias: "m", Endpoint: "chat", Outcome: "ok", DurationMs: 60000}
+				if err := st.InsertUsageEvent(ctx, ev, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			want := map[Granularity]map[string]int64{
+				GranularityHour:  {"2026-01-15T10": 30000, "2026-01-15T12": 0, "2026-01-16T00": 30000, "2026-02-01T00": 30000},
+				GranularityDay:   {"2026-01-15": 0, "2026-01-16": 30000, "2026-02-01": 30000},
+				GranularityMonth: {"2026-01": 0, "2026-02": 30000},
+			}
+			for g, buckets := range want {
+				perf, err := st.Performance(ctx, UsageFilter{}, g)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got := map[string]int64{}
+				for _, b := range perf.Buckets {
+					got[b.Bucket] = b.BusyBeforeMs
+				}
+				if !reflect.DeepEqual(got, buckets) {
+					t.Errorf("%s busy before = %v, want %v", g, got, buckets)
+				}
+			}
+			assertRollupsMatchRaw(t, st, false)
 		})
 	}
 }

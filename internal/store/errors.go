@@ -14,7 +14,7 @@ import (
 // errors chart needs counts only.
 func (s *Store) ErrorSeries(ctx context.Context, f UsageFilter, g Granularity) ([]ErrorSeriesRow, error) {
 	bucket := "SUBSTR(e.bucket, 1, " + strconv.Itoa(g.prefixLen()) + ")"
-	from, args, err := s.aggregateFrom(f, g, false, providerJoin)
+	from, args, err := s.aggregateFrom(f, g, eventRows, providerJoin)
 	if err != nil {
 		return nil, err
 	}
@@ -55,7 +55,7 @@ func (s *Store) ErrorSeries(ctx context.Context, f UsageFilter, g Granularity) (
 func (s *Store) ErrorBreakdown(ctx context.Context, f UsageFilter) ([]ErrorBreakdownRow, error) {
 	const dims = providerNameSQL + `, e.alias, e.endpoint, e.client, e.tags,
 		e.outcome, e.error_kind, e.status_code`
-	from, args, err := s.aggregateFrom(f, GranularityMonth, false, providerJoin)
+	from, args, err := s.aggregateFrom(f, GranularityMonth, eventRows, providerJoin)
 	if err != nil {
 		return nil, err
 	}

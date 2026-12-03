@@ -343,16 +343,44 @@ type UsageSeriesRow struct {
 	Units     map[string]float64
 }
 
-// PerformanceEvent is the timing metadata of one usage event, as the
-// performance view reads it.
-type PerformanceEvent struct {
-	TS           string
+// Performance is the performance view's data for a filter window: request
+// counts and busy time per bucket and per model, and latency histograms.
+type Performance struct {
+	Buckets       []PerformanceBucket
+	Models        []PerformanceModel
+	BucketLatency []LatencyBin // Key is the bucket
+	ModelLatency  []LatencyBin // Key is the provider and Alias the model
+}
+
+// PerformanceBucket is one rollup bucket: every request that ended in it,
+// their summed duration, and the part of it before the bucket started.
+type PerformanceBucket struct {
+	Bucket       string
+	Requests     int64
 	DurationMs   int64
-	TTFTMs       sql.NullInt64
-	OutputTokens sql.NullFloat64
-	Outcome      string
-	Cancelled    bool
-	Streamed     bool
-	Alias        string
-	Provider     string
+	BusyBeforeMs int64
+}
+
+type PerformanceModel struct {
+	Provider string
+	Alias    string
+	Requests int64
+}
+
+// LatencyBin is one histogram bin of a latency metric: the number of samples
+// in it and their sum.
+type LatencyBin struct {
+	Key     string
+	Alias   string
+	Metric  string
+	Bin     int64
+	Samples int64
+	Total   float64
+}
+
+// PerformanceSpan is the end and length of one request, for peak
+// concurrency.
+type PerformanceSpan struct {
+	TS         string
+	DurationMs int64
 }

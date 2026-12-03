@@ -45,7 +45,7 @@ A self-hosted OpenAI-compatible LLM proxy: one static Go binary, per-user API ke
 
 - Streamed requests get `stream_options.include_usage` forced on; usage merges max-wins across chunks. Client aborts cancel the upstream but still record partial usage flagged `cancelled`.
 - Unpriced usage is recorded as unpriced (`cost: null`), never as zero.
-- Usage aggregates read `usage_rollup` and `usage_rollup_quantity`, kept current by insert triggers (`internal/store/rollup.go`). A new usage dimension or measure needs a rollup column, a trigger update and a migration that rebuilds the rollups. `rollup_test.go` checks every aggregate against the raw-event path.
+- Usage aggregates read `usage_rollup`, `usage_rollup_quantity` and `usage_rollup_latency`, kept current by insert triggers (`internal/store/rollup.go`); the request log uses their counts to find a page's hours. A new usage dimension or measure needs a rollup column, a trigger update and a migration that rebuilds the rollups. `rollup_test.go` checks every aggregate against the raw-event path.
 - Model aliases are globally unique; ambiguity is a 409 at write time, one alias hop max.
 - Admin mutations write a metadata-only `admin_event` row in the same transaction.
 - API keys are stored as HMAC-SHA256 under a secret outside the database (`LLMPROXY_KEY_SECRET` or the generated secret file); plaintext shown once at mint.

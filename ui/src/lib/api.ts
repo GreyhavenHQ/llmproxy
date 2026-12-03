@@ -330,9 +330,10 @@ export interface PerfFigure {
   p95: number | null
 }
 
+// peak is null when the range holds too many requests to sweep.
 export interface PerfConcurrency {
   average: number
-  peak: number
+  peak: number | null
 }
 
 // requests counts every request; measured counts the ok, uncancelled ones

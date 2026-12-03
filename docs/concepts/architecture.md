@@ -192,10 +192,17 @@ the raw events would, and a five-year view reads a few thousand rows.
 Database triggers maintain the rollups in the transaction that records each
 event. Every writer therefore keeps them current, an older replica during a
 rolling deploy included, and they cannot disagree with the events they sum.
-Raw events remain the record: the request log and the performance view read
-them, and nothing is deleted. Maintaining the rollups in application code
-would miss writes from replicas that predate them; refreshing them on a
-schedule would make the dashboards lag the request log.
+Maintaining them in application code would miss writes from replicas that
+predate them; refreshing them on a schedule would make the dashboards lag the
+request log.
+
+Raw events remain the record, and nothing is deleted. The request log reads
+them, after using the rollup counts to find the hours that hold the requested
+page, so a deep page or a rare filter reads one page of events rather than
+every newer one. Latency percentiles cannot be summed, so the rollups keep
+histograms with 3% bins: means are exact and percentiles are within 3%. Peak
+concurrency needs every request's span, so the performance view reads it from
+raw events and leaves it out for ranges holding more than 200,000 requests.
 
 ### The schema is content-free by construction
 
