@@ -253,11 +253,11 @@ func TestRequestCountsExcludeFailedOver(t *testing.T) {
 	if err != nil || len(summary) != 1 || summary[0].Requests != 1 {
 		t.Fatalf("summary = %+v %v", summary, err)
 	}
-	series, err := st.UsageSeries(ctx, store.UsageFilter{}, false)
+	series, err := st.UsageSeries(ctx, store.UsageFilter{}, store.GranularityDay)
 	if err != nil || len(series) != 1 || series[0].Requests != 1 || series[0].Failed != 0 {
 		t.Fatalf("series = %+v %v", series, err)
 	}
-	errs, err := st.ErrorSeries(ctx, store.UsageFilter{}, false)
+	errs, err := st.ErrorSeries(ctx, store.UsageFilter{}, store.GranularityDay)
 	if err != nil || len(errs) != 1 || errs[0].Requests != 2 {
 		t.Fatalf("error series = %+v %v", errs, err)
 	}

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"log/slog"
+	"time"
 )
 
 // Schema evolution is versioned, not best-effort. Init runs the base Schema
@@ -84,7 +85,50 @@ var migrations = []migration{
 	addColumn("011_usage_event_ttft_ms", "usage_event", "ttft_ms", "INTEGER"),
 	addColumn("012_model_binding_strategy", "model_binding", "strategy", "TEXT NOT NULL DEFAULT ''"),
 	addColumn("013_usage_event_failed_over", "usage_event", "failed_over", "INTEGER NOT NULL DEFAULT 0"),
+	// The rollups arrive in two steps so writers are never blocked for the
+	// length of a backfill. 014 fills them from every event, reading only.
+	// 015 then locks out writers, recomputes from an hour before the newest
+	// backfilled event (catching what an older replica wrote in between) and
+	// installs the triggers that keep them current from then on.
+	{version: "014_usage_rollup_backfill", apply: func(ctx context.Context, tx *sql.Tx, s *Store) error {
+		slog.Info("backfilling usage rollups from every recorded event; this can take a while on a large database")
+		return s.rebuildRollups(ctx, tx, time.Time{})
+	}},
+	{version: "015_usage_rollup_triggers", apply: func(ctx context.Context, tx *sql.Tx, s *Store) error {
+		if s.dialect == "postgres" {
+			if _, err := tx.ExecContext(ctx,
+				`LOCK TABLE usage_event, usage_quantity IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+				return err
+			}
+		}
+		var last sql.NullString
+		if err := tx.QueryRowContext(ctx,
+			`SELECT MAX(last_ts) FROM usage_rollup WHERE granularity = 'hour'`).Scan(&last); err != nil {
+			return err
+		}
+		var from time.Time
+		if last.Valid {
+			at, err := parseBound(last.String)
+			if err != nil {
+				return err
+			}
+			from = GranularityHour.floor(*at).Add(-time.Hour)
+		}
+		if err := s.rebuildRollups(ctx, tx, from); err != nil {
+			return err
+		}
+		for _, stmt := range rollupTriggerDDL(s.dialect) {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				return err
+			}
+		}
+		return nil
+	}},
 }
+
+// migrationLockKey names the Postgres advisory lock that serialises
+// migrations across replicas starting together.
+const migrationLockKey = 0x6c6c6d70726f7879
 
 // migrate applies every pending migration in order. Each runs in its own
 // transaction together with its schema_migration bookkeeping row, so a change
@@ -92,6 +136,19 @@ var migrations = []migration{
 func (s *Store) migrate(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, schemaMigrationDDL); err != nil {
 		return err
+	}
+	if s.dialect == "postgres" {
+		conn, err := s.db.Conn(ctx)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = conn.Close() }()
+		if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock($1)`, int64(migrationLockKey)); err != nil {
+			return fmt.Errorf("migration lock: %w", err)
+		}
+		defer func() {
+			_, _ = conn.ExecContext(context.Background(), `SELECT pg_advisory_unlock($1)`, int64(migrationLockKey))
+		}()
 	}
 	applied, err := s.appliedMigrations(ctx)
 	if err != nil {
@@ -101,6 +158,7 @@ func (s *Store) migrate(ctx context.Context) error {
 		if applied[m.version] {
 			continue
 		}
+		started := time.Now()
 		tx, err := s.db.BeginTx(ctx, nil)
 		if err != nil {
 			return err
@@ -118,7 +176,7 @@ func (s *Store) migrate(ctx context.Context) error {
 		if err := tx.Commit(); err != nil {
 			return fmt.Errorf("migration %s: commit: %w", m.version, err)
 		}
-		slog.Info("applied schema migration", "version", m.version)
+		slog.Info("applied schema migration", "version", m.version, "duration", time.Since(started).Round(time.Millisecond))
 	}
 	return nil
 }

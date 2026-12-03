@@ -148,6 +148,84 @@ CREATE TABLE IF NOT EXISTS usage_quantity (
     measurement TEXT NOT NULL DEFAULT 'upstream_reported'
 );
 CREATE INDEX IF NOT EXISTS idx_usage_quantity_event ON usage_quantity(usage_event_id);
+-- Rollups of usage_event and usage_quantity, maintained by database triggers
+-- (see rollup.go) and read by every usage aggregate. granularity is hour, day
+-- or month, and bucket is the matching prefix of the UTC timestamp. Every column
+-- an aggregate groups or filters by is part of the key, so a rollup row sums
+-- events that no query can tell apart. status_code -1 stands for none. The
+-- band columns count events by duration, with the boundaries of
+-- durationBandBounds. busy_before_ms is the part of those durations that fell
+-- before the bucket started (see busyBeforeSQL). usage_rollup_latency holds
+-- histograms of the ok, uncancelled requests: per metric (duration_ms,
+-- ttft_ms, tokens_per_second), the number and sum of samples in each 3% bin.
+CREATE TABLE IF NOT EXISTS usage_rollup (
+    granularity TEXT NOT NULL,
+    bucket TEXT NOT NULL,
+    principal_id TEXT NOT NULL,
+    api_key_id TEXT NOT NULL,
+    provider_id TEXT NOT NULL,
+    alias TEXT NOT NULL,
+    endpoint TEXT NOT NULL,
+    client TEXT NOT NULL,
+    tags TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    error_kind TEXT NOT NULL,
+    status_code INTEGER NOT NULL,
+    cancelled INTEGER NOT NULL,
+    failed_over INTEGER NOT NULL,
+    requests INTEGER NOT NULL,
+    unpriced INTEGER NOT NULL,
+    cost DOUBLE PRECISION,
+    duration_ms BIGINT NOT NULL,
+    busy_before_ms BIGINT NOT NULL,
+    last_ts TEXT NOT NULL,
+    band_0 INTEGER NOT NULL,
+    band_1 INTEGER NOT NULL,
+    band_2 INTEGER NOT NULL,
+    band_3 INTEGER NOT NULL,
+    band_4 INTEGER NOT NULL,
+    band_5 INTEGER NOT NULL,
+    band_6 INTEGER NOT NULL,
+    PRIMARY KEY (granularity, bucket, principal_id, api_key_id, provider_id, alias, endpoint,
+        client, tags, outcome, error_kind, status_code, cancelled, failed_over)
+);
+CREATE TABLE IF NOT EXISTS usage_rollup_quantity (
+    granularity TEXT NOT NULL,
+    bucket TEXT NOT NULL,
+    principal_id TEXT NOT NULL,
+    api_key_id TEXT NOT NULL,
+    provider_id TEXT NOT NULL,
+    alias TEXT NOT NULL,
+    endpoint TEXT NOT NULL,
+    client TEXT NOT NULL,
+    tags TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    error_kind TEXT NOT NULL,
+    status_code INTEGER NOT NULL,
+    cancelled INTEGER NOT NULL,
+    failed_over INTEGER NOT NULL,
+    unit TEXT NOT NULL,
+    quantity DOUBLE PRECISION NOT NULL,
+    PRIMARY KEY (granularity, bucket, principal_id, api_key_id, provider_id, alias, endpoint,
+        client, tags, outcome, error_kind, status_code, cancelled, failed_over, unit)
+);
+CREATE TABLE IF NOT EXISTS usage_rollup_latency (
+    granularity TEXT NOT NULL,
+    bucket TEXT NOT NULL,
+    principal_id TEXT NOT NULL,
+    api_key_id TEXT NOT NULL,
+    provider_id TEXT NOT NULL,
+    alias TEXT NOT NULL,
+    endpoint TEXT NOT NULL,
+    client TEXT NOT NULL,
+    tags TEXT NOT NULL,
+    metric TEXT NOT NULL,
+    bin INTEGER NOT NULL,
+    samples INTEGER NOT NULL,
+    total DOUBLE PRECISION NOT NULL,
+    PRIMARY KEY (granularity, bucket, principal_id, api_key_id, provider_id, alias, endpoint,
+        client, tags, metric, bin)
+);
 CREATE TABLE IF NOT EXISTS pricing_feed (
     id TEXT PRIMARY KEY,
     version TEXT NOT NULL,

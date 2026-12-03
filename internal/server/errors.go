@@ -84,12 +84,12 @@ func (s *Server) handleStatsErrors(w http.ResponseWriter, r *http.Request, auth 
 		return
 	}
 
-	rows, err := s.store.ErrorSeries(r.Context(), filter, granularity == "hour")
+	rows, err := s.store.ErrorSeries(r.Context(), filter, storeGranularity(granularity))
 	if err != nil {
 		internalErr(w, "failed to summarise errors")
 		return
 	}
-	// Roll the store's hour/day rows up into the requested granularity and
+	// Roll the store's rows up into the requested granularity and
 	// gap-fill, the same shape handleUsageSeries emits.
 	byStart := make(map[time.Time]*store.ErrorSeriesRow, len(rows))
 	var earliest time.Time

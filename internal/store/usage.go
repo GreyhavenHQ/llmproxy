@@ -96,14 +96,31 @@ func (s *Store) ListQuantities(ctx context.Context, usageEventID string) ([]Usag
 // second ordering key keeps paging stable when several events share a
 // timestamp.
 func (s *Store) ListRequests(ctx context.Context, f UsageFilter, limit, offset int) ([]RequestLogRow, error) {
-	where, args := usageWhere(f)
 	// The provider join must be aliased `p`, as usageWhere's provider clause
 	// expects; the principal join takes `pp`.
+	where, args := usageWhere(f)
+	source := `usage_event e`
+	if !s.rawAggregates && (f.hasDimensions() || offset >= seekOffsetThreshold) {
+		ranges, within, err := s.seekRequests(ctx, f, limit, offset)
+		if err != nil || len(ranges) == 0 {
+			return nil, err
+		}
+		// One branch per range, so each reads its range off the timestamp
+		// index; a single OR of ranges is not planned as index bounds.
+		dims, dimArgs := usageWhere(f.dimensions())
+		branches := make([]string, len(ranges))
+		args = nil
+		for i, r := range ranges {
+			branches[i] = `SELECT e.* FROM usage_event e` + providerJoin + dims + ` AND e.ts >= ? AND e.ts < ?`
+			args = append(append(args, dimArgs...), r.from.Format(TimeFormat), r.to.Format(TimeFormat))
+		}
+		source, where, offset = "("+strings.Join(branches, "\nUNION ALL\n")+") e", "", within
+	}
 	rows, err := s.db.QueryContext(ctx, s.q(`
 		SELECT e.id, e.ts, COALESCE(pp.name, e.principal_id), `+providerNameSQL+`, e.alias, e.endpoint,
 			e.client, e.tags, e.api_key_id, COALESCE(k.label, ''), COALESCE(k.key_suffix, ''), e.outcome,
 			e.error_kind, e.status_code, e.streamed, e.cancelled, e.cost, e.unpriced, e.duration_ms, e.ttft_ms, e.failed_over
-		FROM usage_event e
+		FROM `+source+`
 			LEFT JOIN principal pp ON e.principal_id = pp.id
 			LEFT JOIN provider p ON e.provider_id = p.id
 			LEFT JOIN api_key k ON e.api_key_id = k.id`+where+`
@@ -165,11 +182,13 @@ func (s *Store) ListRequests(ctx context.Context, f UsageFilter, limit, offset i
 
 // CountRequests is the size of the filtered set, for the pager.
 func (s *Store) CountRequests(ctx context.Context, f UsageFilter) (int64, error) {
-	where, args := usageWhere(f)
+	from, args, err := s.aggregateFrom(f, GranularityMonth, eventRows, providerJoin)
+	if err != nil {
+		return 0, err
+	}
 	var n int64
-	err := s.db.QueryRowContext(ctx, s.q(`
-		SELECT COUNT(*) FROM usage_event e
-			LEFT JOIN provider p ON e.provider_id = p.id`+where), args...).Scan(&n)
+	err = s.db.QueryRowContext(ctx, s.q(`
+		SELECT COALESCE(`+sumInt("e.requests")+`, 0) FROM `+from), args...).Scan(&n)
 	return n, err
 }
 
@@ -181,11 +200,15 @@ const facetLimit = 500
 // RequestFacets lists the distinct filter values present in a window. Six
 // small scans, fetched only when the window changes.
 func (s *Store) RequestFacets(ctx context.Context, since, until string) (RequestFacets, error) {
-	where, args := usageWhere(UsageFilter{Since: since, Until: until})
+	window := UsageFilter{Since: since, Until: until}
 	var out RequestFacets
 
-	strs := func(query string) ([]string, error) {
-		rows, err := s.db.QueryContext(ctx, s.q(query), args...)
+	strs := func(joins, query string) ([]string, error) {
+		from, args, err := s.aggregateFrom(window, GranularityMonth, eventRows, joins)
+		if err != nil {
+			return nil, err
+		}
+		rows, err := s.db.QueryContext(ctx, s.q(strings.Replace(query, "{from}", from, 1)), args...)
 		if err != nil {
 			return nil, err
 		}
@@ -203,35 +226,26 @@ func (s *Store) RequestFacets(ctx context.Context, since, until string) (Request
 		return values, rows.Err()
 	}
 
+	limit := ` LIMIT ` + strconv.Itoa(facetLimit)
 	var err error
-	if out.Principals, err = strs(`
-		SELECT DISTINCT COALESCE(pp.name, e.principal_id) AS name
-		FROM usage_event e LEFT JOIN principal pp ON e.principal_id = pp.id` + where + `
-		ORDER BY name LIMIT ` + strconv.Itoa(facetLimit)); err != nil {
+	if out.Principals, err = strs(` LEFT JOIN principal pp ON e.principal_id = pp.id`,
+		`SELECT DISTINCT COALESCE(pp.name, e.principal_id) AS name FROM {from} ORDER BY name`+limit); err != nil {
 		return out, err
 	}
-	if out.Providers, err = strs(`
-		SELECT DISTINCT ` + providerNameSQL + ` AS name
-		FROM usage_event e LEFT JOIN provider p ON e.provider_id = p.id` + where + `
-		ORDER BY name LIMIT ` + strconv.Itoa(facetLimit)); err != nil {
+	if out.Providers, err = strs(providerJoin,
+		`SELECT DISTINCT `+providerNameSQL+` AS name FROM {from} ORDER BY name`+limit); err != nil {
 		return out, err
 	}
-	if out.Models, err = strs(`
-		SELECT DISTINCT e.alias FROM usage_event e` + where + `
-		ORDER BY e.alias LIMIT ` + strconv.Itoa(facetLimit)); err != nil {
+	if out.Models, err = strs("", `SELECT DISTINCT e.alias FROM {from} ORDER BY e.alias`+limit); err != nil {
 		return out, err
 	}
-	if out.Clients, err = strs(`
-		SELECT DISTINCT e.client FROM usage_event e` + where + `
-		ORDER BY e.client LIMIT ` + strconv.Itoa(facetLimit)); err != nil {
+	if out.Clients, err = strs("", `SELECT DISTINCT e.client FROM {from} ORDER BY e.client`+limit); err != nil {
 		return out, err
 	}
 
 	// Tags are stored as one canonical list per event, so the distinct lists
 	// are split back into pairs here rather than in SQL.
-	lists, err := strs(`
-		SELECT DISTINCT e.tags FROM usage_event e` + where + ` AND e.tags <> ''
-		ORDER BY e.tags LIMIT ` + strconv.Itoa(facetLimit))
+	lists, err := strs("", `SELECT DISTINCT e.tags FROM {from} AND e.tags <> '' ORDER BY e.tags`+limit)
 	if err != nil {
 		return out, err
 	}
@@ -255,12 +269,15 @@ func (s *Store) RequestFacets(ctx context.Context, since, until string) (Request
 
 	// Keys are the API keys that actually appear in the window; relay tokens
 	// share the column but match no api_key row, so they drop out here.
+	from, args, err := s.aggregateFrom(window, GranularityMonth, eventRows,
+		` JOIN api_key k ON e.api_key_id = k.id LEFT JOIN principal pp ON k.principal_id = pp.id`)
+	if err != nil {
+		return out, err
+	}
 	keys, err := s.db.QueryContext(ctx, s.q(`
 		SELECT DISTINCT k.id, k.label, k.key_suffix, COALESCE(pp.name, k.principal_id) AS owner
-		FROM usage_event e
-			JOIN api_key k ON e.api_key_id = k.id
-			LEFT JOIN principal pp ON k.principal_id = pp.id`+where+`
-		ORDER BY owner, k.label LIMIT `+strconv.Itoa(facetLimit)), args...)
+		FROM `+from+`
+		ORDER BY owner, k.label`+limit), args...)
 	if err != nil {
 		return out, err
 	}
@@ -409,16 +426,40 @@ func usageWhere(f UsageFilter) (string, []any) {
 	return where, args
 }
 
+// dimensions is the filter without its window, which usageSource consumes.
+func (f UsageFilter) dimensions() UsageFilter {
+	f.Since, f.Until = "", ""
+	return f
+}
+
+// providerJoin resolves provider names for providerNameSQL and the provider
+// filter.
+const providerJoin = ` LEFT JOIN provider p ON e.provider_id = p.id`
+
+// aggregateFrom builds "source joins WHERE filters" for an aggregate over the
+// window of f, in rollup shape (see usageSource), with the arguments in order.
+func (s *Store) aggregateFrom(f UsageFilter, coarsest Granularity, kind rollupKind, joins string) (string, []any, error) {
+	src, args, err := s.usageSource(f, coarsest, kind)
+	if err != nil {
+		return "", nil, err
+	}
+	where, whereArgs := usageWhere(f.dimensions())
+	return src + joins + where, append(args, whereArgs...), nil
+}
+
 // UsageSummary aggregates by (principal, alias, endpoint) with per-unit sums.
 // Empty principalID/since/until disable the corresponding filter.
 func (s *Store) UsageSummary(ctx context.Context, principalID, since, until string) ([]UsageSummaryRow, error) {
-	where, args := usageWhere(UsageFilter{PrincipalID: principalID, Since: since, Until: until})
-	where += servedSQL
-
+	f := UsageFilter{PrincipalID: principalID, Since: since, Until: until}
+	from, args, err := s.aggregateFrom(f, GranularityMonth, eventRows, "")
+	if err != nil {
+		return nil, err
+	}
 	rowsByKey := make(map[[3]string]*UsageSummaryRow)
 	events, err := s.db.QueryContext(ctx, s.q(`
-		SELECT e.principal_id, e.alias, e.endpoint, COUNT(*), SUM(e.cost), SUM(e.cancelled)
-		FROM usage_event e`+where+`
+		SELECT e.principal_id, e.alias, e.endpoint, `+sumInt("e.requests")+`, SUM(e.cost),
+			`+sumInt("e.cancelled * e.requests")+`
+		FROM `+from+servedSQL+`
 		GROUP BY e.principal_id, e.alias, e.endpoint`), args...)
 	if err != nil {
 		return nil, err
@@ -436,10 +477,14 @@ func (s *Store) UsageSummary(ctx context.Context, principalID, since, until stri
 		return nil, err
 	}
 
+	from, args, err = s.aggregateFrom(f, GranularityMonth, quantityRows, "")
+	if err != nil {
+		return nil, err
+	}
 	quantities, err := s.db.QueryContext(ctx, s.q(`
-		SELECT e.principal_id, e.alias, e.endpoint, q.unit, `+anthropicFlagSQL+`, SUM(q.quantity)
-		FROM usage_quantity q JOIN usage_event e ON q.usage_event_id = e.id`+where+`
-		GROUP BY e.principal_id, e.alias, e.endpoint, q.unit, `+anthropicFlagSQL), args...)
+		SELECT e.principal_id, e.alias, e.endpoint, e.unit, `+anthropicFlagSQL+`, SUM(e.quantity)
+		FROM `+from+servedSQL+`
+		GROUP BY e.principal_id, e.alias, e.endpoint, e.unit, `+anthropicFlagSQL), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -478,14 +523,17 @@ func (s *Store) UsageSummary(ctx context.Context, principalID, since, until stri
 // models probes report no model and no usage) have no place in a by-model
 // breakdown. Both stay visible in the series and the log.
 func (s *Store) UsageBreakdown(ctx context.Context, f UsageFilter) ([]UsageBreakdownRow, error) {
-	where, args := usageWhere(f)
-	where += completedSQL + ` AND e.alias <> ''`
 	const dims = `e.principal_id, ` + providerNameSQL + `, e.alias, e.endpoint, e.client, e.tags`
+	const keep = completedSQL + ` AND e.alias <> ''`
 
+	from, args, err := s.aggregateFrom(f, GranularityMonth, eventRows, providerJoin)
+	if err != nil {
+		return nil, err
+	}
 	rowsByKey := make(map[[6]string]*UsageBreakdownRow)
 	events, err := s.db.QueryContext(ctx, s.q(`
-		SELECT `+dims+`, COUNT(*), SUM(e.cost), SUM(e.cancelled)
-		FROM usage_event e LEFT JOIN provider p ON e.provider_id = p.id`+where+`
+		SELECT `+dims+`, `+sumInt("e.requests")+`, SUM(e.cost), `+sumInt("e.cancelled * e.requests")+`
+		FROM `+from+keep+`
 		GROUP BY `+dims), args...)
 	if err != nil {
 		return nil, err
@@ -504,11 +552,14 @@ func (s *Store) UsageBreakdown(ctx context.Context, f UsageFilter) ([]UsageBreak
 		return nil, err
 	}
 
+	from, args, err = s.aggregateFrom(f, GranularityMonth, quantityRows, providerJoin)
+	if err != nil {
+		return nil, err
+	}
 	quantities, err := s.db.QueryContext(ctx, s.q(`
-		SELECT `+dims+`, q.unit, SUM(q.quantity)
-		FROM usage_quantity q JOIN usage_event e ON q.usage_event_id = e.id
-			LEFT JOIN provider p ON e.provider_id = p.id`+where+`
-		GROUP BY `+dims+`, q.unit`), args...)
+		SELECT `+dims+`, e.unit, SUM(e.quantity)
+		FROM `+from+keep+`
+		GROUP BY `+dims+`, e.unit`), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -540,27 +591,26 @@ func (s *Store) UsageBreakdown(ctx context.Context, f UsageFilter) ([]UsageBreak
 	return out, nil
 }
 
-// UsageSeries aggregates usage into fixed-width time buckets, by hour or by
-// day. Bucketing is a prefix of the stored UTC timestamp, so it needs no
+// UsageSeries aggregates usage into fixed-width time buckets of granularity
+// g, keyed by the matching prefix of the stored UTC timestamp, so it needs no
 // backend-specific date functions. Empty filter fields disable that filter.
-func (s *Store) UsageSeries(ctx context.Context, f UsageFilter, hourly bool) ([]UsageSeriesRow, error) {
-	bucket := "SUBSTR(e.ts, 1, 10)"
-	if hourly {
-		bucket = "SUBSTR(e.ts, 1, 13)"
-	}
-	where, args := usageWhere(f)
-	where += servedSQL
+func (s *Store) UsageSeries(ctx context.Context, f UsageFilter, g Granularity) ([]UsageSeriesRow, error) {
+	bucket := "SUBSTR(e.bucket, 1, " + strconv.Itoa(g.prefixLen()) + ")"
 
 	// A cancelled request is its own outcome, so the three counts partition
 	// the total exactly.
+	from, args, err := s.aggregateFrom(f, g, eventRows, providerJoin)
+	if err != nil {
+		return nil, err
+	}
 	rowsByBucket := make(map[string]*UsageSeriesRow)
 	events, err := s.db.QueryContext(ctx, s.q(`
-		SELECT `+bucket+`, COUNT(*),
-			SUM(CASE WHEN e.cancelled = 0 AND e.outcome = 'ok' THEN 1 ELSE 0 END),
-			SUM(e.cancelled),
-			SUM(CASE WHEN e.cancelled = 0 AND e.outcome <> 'ok' THEN 1 ELSE 0 END),
-			SUM(e.unpriced), SUM(e.cost)
-		FROM usage_event e LEFT JOIN provider p ON e.provider_id = p.id`+where+`
+		SELECT `+bucket+`, `+sumInt("e.requests")+`,
+			`+sumInt("CASE WHEN e.cancelled = 0 AND e.outcome = 'ok' THEN e.requests ELSE 0 END")+`,
+			`+sumInt("e.cancelled * e.requests")+`,
+			`+sumInt("CASE WHEN e.cancelled = 0 AND e.outcome <> 'ok' THEN e.requests ELSE 0 END")+`,
+			`+sumInt("e.unpriced")+`, SUM(e.cost)
+		FROM `+from+servedSQL+`
 		GROUP BY `+bucket), args...)
 	if err != nil {
 		return nil, err
@@ -579,11 +629,14 @@ func (s *Store) UsageSeries(ctx context.Context, f UsageFilter, hourly bool) ([]
 		return nil, err
 	}
 
+	from, args, err = s.aggregateFrom(f, g, quantityRows, providerJoin)
+	if err != nil {
+		return nil, err
+	}
 	quantities, err := s.db.QueryContext(ctx, s.q(`
-		SELECT `+bucket+`, q.unit, `+anthropicFlagSQL+`, SUM(q.quantity)
-		FROM usage_quantity q JOIN usage_event e ON q.usage_event_id = e.id
-			LEFT JOIN provider p ON e.provider_id = p.id`+where+`
-		GROUP BY `+bucket+`, q.unit, `+anthropicFlagSQL), args...)
+		SELECT `+bucket+`, e.unit, `+anthropicFlagSQL+`, SUM(e.quantity)
+		FROM `+from+servedSQL+`
+		GROUP BY `+bucket+`, e.unit, `+anthropicFlagSQL), args...)
 	if err != nil {
 		return nil, err
 	}
