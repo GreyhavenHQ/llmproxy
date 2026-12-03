@@ -35,8 +35,11 @@ func Open(databaseURL string) (*Store, error) {
 		}
 	default:
 		path := strings.TrimPrefix(databaseURL, "sqlite://")
+		// _txlock=immediate takes the write lock at BEGIN: a transaction that
+		// reads before it writes then waits for a concurrent writer instead of
+		// failing with SQLITE_BUSY when it tries to upgrade.
 		dsn := "file:" + path +
-			"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(30000)&_pragma=synchronous(NORMAL)"
+			"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(30000)&_pragma=synchronous(NORMAL)&_txlock=immediate"
 		db, err = sql.Open("sqlite", dsn)
 		if err == nil {
 			db.SetMaxOpenConns(8)
