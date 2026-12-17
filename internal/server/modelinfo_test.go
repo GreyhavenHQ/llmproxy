@@ -183,7 +183,7 @@ func TestModelInfoInputKeepsVisionInStep(t *testing.T) {
 		t.Fatalf("conflicting capabilities and model_info in one patch: %d %s", status, code)
 	}
 
-	view = mustPatchModel(t, e, "slow", obj{"capabilities": []any{"chat", "vision"}})
+	mustPatchModel(t, e, "slow", obj{"capabilities": []any{"chat", "vision"}})
 	view = mustPatchModel(t, e, "slow", obj{"model_info": obj{"limit": obj{"context": 1000}}})
 	if !hasCap(view, "vision") {
 		t.Fatalf("model_info without input changed vision: %v", view["capabilities"])
