@@ -291,6 +291,8 @@ components:
             Whether the model is kept off this list. Only ever true when the
             list was fetched with `include_hidden=1`. An extension to the
             OpenAI shape.
+        model_info:
+          $ref: '#/components/schemas/ModelInfo'
         pricing:
           $ref: '#/components/schemas/ModelPricing'
           description: >
@@ -304,6 +306,94 @@ components:
             True when a price in force is keyed on another name (the model
             this one points at, or the upstream name) rather than this one.
             Present only with `include_pricing=1`.
+
+    ModelInfo:
+      type: [object, "null"]
+      additionalProperties: false
+      description: >
+        What an admin declared about a model for clients to read. Every key is
+        optional, and a missing key means "not declared", which is different
+        from `false` or `0`. `null` when nothing is declared. The proxy
+        enforces none of it. On an alias it is the target's; with several
+        targets it is what holds for all of them (lowest limits, `true` only
+        when every target says so, common list entries).
+      properties:
+        limit:
+          type: object
+          additionalProperties: false
+          properties:
+            context:
+              type: integer
+              minimum: 1
+              description: Context window in tokens.
+            input:
+              type: integer
+              minimum: 1
+              description: Largest input in tokens, at most `context`.
+            output:
+              type: integer
+              minimum: 1
+              description: Largest output in tokens.
+        capabilities:
+          type: object
+          additionalProperties: false
+          properties:
+            tools:
+              type: boolean
+            temperature:
+              type: boolean
+            reasoning:
+              type: object
+              additionalProperties: false
+              required: [supported]
+              description: >
+                `toggle`, `effort` and `budget` are only accepted with
+                `supported: true`.
+              properties:
+                supported:
+                  type: boolean
+                toggle:
+                  type: boolean
+                  description: Reasoning can be switched off.
+                effort:
+                  type: array
+                  maxItems: 16
+                  items:
+                    type: string
+                    maxLength: 32
+                budget:
+                  type: object
+                  additionalProperties: false
+                  properties:
+                    min:
+                      type: integer
+                      minimum: 0
+                    max:
+                      type: integer
+                      minimum: 1
+            input:
+              type: array
+              items:
+                $ref: '#/components/schemas/Modality'
+            output:
+              type: array
+              items:
+                $ref: '#/components/schemas/Modality'
+            freeform:
+              type: array
+              items:
+                type: string
+                enum: [text, regex, lark]
+        family:
+          type: string
+          maxLength: 100
+        release_date:
+          type: string
+          description: '`YYYY-MM` or `YYYY-MM-DD`.'
+
+    Modality:
+      type: string
+      enum: [text, image, audio, video, pdf]
 
     ModelList:
       type: object
@@ -668,7 +758,7 @@ components:
       type: object
       required:
         [alias, provider, upstream_name, capabilities, target, origin,
-         created_at, pricing, pricing_inherited, hidden]
+         created_at, pricing, pricing_inherited, hidden, model_info]
       properties:
         alias:
           type: string
@@ -715,6 +805,8 @@ components:
             True when the model is kept out of `GET /v1/models`. It still
             serves requests under this name. The flag is the row's own: hiding
             a model does not hide the aliases pointing at it.
+        model_info:
+          $ref: '#/components/schemas/ModelInfo'
 
     AliasTarget:
       type: object
@@ -823,6 +915,12 @@ components:
           type: boolean
           default: false
           description: Bind the model but keep it off `GET /v1/models`.
+        model_info:
+          $ref: '#/components/schemas/ModelInfo'
+          description: >
+            Rejected with `invalid_target` for a `target`; an alias inherits
+            it. Declaring `capabilities.input` sets the `vision` capability to
+            match (on when the list contains `image`).
 
     ModelPatchRequest:
       type: object
@@ -870,6 +968,13 @@ components:
             Take the model off `GET /v1/models`, or put it back. Accepted on
             an alias too, and independent of its target. The model keeps
             serving under its name either way.
+        model_info:
+          $ref: '#/components/schemas/ModelInfo'
+          description: >
+            Replaces the whole object. `null` or `{}` clears it, and leaving
+            the key out keeps what is stored. Rejected with `invalid_target`
+            on an alias. Declaring `capabilities.input` sets the `vision`
+            capability to match.
 
     Capability:
       type: string
@@ -2077,8 +2182,11 @@ paths:
         '400':
           description: >
             `invalid_json`, `invalid_alias`, `invalid_upstream_name`,
-            `invalid_origin`, `invalid_capabilities`, or `invalid_target`
-            (both routing forms given, or a target that is itself an alias).
+            `invalid_origin`, `invalid_capabilities`, `invalid_model_info`
+            (unknown key, value out of range, or `capabilities` disagreeing
+            with the declared input modalities on `vision`), or
+            `invalid_target` (both routing forms given, or a target that is
+            itself an alias).
           content:
             application/json:
               schema:
@@ -2169,9 +2277,11 @@ paths:
                 $ref: '#/components/schemas/ModelView'
         '400':
           description: >
-            `invalid_json`, `invalid_alias`, `invalid_capabilities`, or
-            `invalid_target` (editing what an alias inherits, or a target that
-            is itself an alias).
+            `invalid_json`, `invalid_alias`, `invalid_capabilities`,
+            `invalid_model_info` (unknown key, value out of range, or
+            `capabilities` disagreeing with the declared input modalities on
+            `vision`), or `invalid_target` (editing what an alias inherits, or
+            a target that is itself an alias).
           content:
             application/json:
               schema:
