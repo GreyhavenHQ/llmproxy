@@ -10,6 +10,14 @@ import {
 import { useAsync } from '@/lib/useAsync'
 import { STRATEGIES, strategyLabel, weightShare } from '@/lib/strategies'
 import { Combobox, type ComboboxOption } from '@/components/Combobox'
+import {
+  EMPTY_MODEL_INFO,
+  ModelInfoFields,
+  fromModelInfoForm,
+  modelInfoSummary,
+  toModelInfoForm,
+  type ModelInfoForm,
+} from '@/components/ModelInfoFields'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -194,6 +202,31 @@ interface ModelForm {
   strategy: string
   capabilities: string[]
   prices: PriceForm
+  info: ModelInfoForm
+}
+
+// vision and the image input modality state one fact, and once input
+// modalities are declared the server makes vision follow them. The two
+// helpers below keep the form's two controls equal so it never sends a
+// conflict.
+function withInfo<T extends ModelForm>(f: T, info: ModelInfoForm): T {
+  let next = info
+  const startsDeclaring = f.info.inputModalities.length === 0 && info.inputModalities.length > 0
+  if (startsDeclaring && f.capabilities.includes('vision') && !info.inputModalities.includes('image')) {
+    next = { ...info, inputModalities: [...info.inputModalities, 'image'] }
+  }
+  if (next.inputModalities.length === 0) return { ...f, info: next }
+  const capabilities = f.capabilities.filter((c) => c !== 'vision')
+  if (next.inputModalities.includes('image')) capabilities.push('vision')
+  return { ...f, info: next, capabilities }
+}
+
+function withCapabilities<T extends ModelForm>(f: T, capabilities: string[]): T {
+  const declared = f.info.inputModalities
+  if (declared.length === 0) return { ...f, capabilities }
+  const inputModalities = declared.filter((m) => m !== 'image')
+  if (capabilities.includes('vision')) inputModalities.push('image')
+  return { ...f, capabilities, info: { ...f.info, inputModalities } }
 }
 
 interface EditState extends ModelForm {
@@ -444,6 +477,7 @@ export function Models() {
     strategy: 'failover',
     capabilities: ['chat', 'chat_stream'],
     prices: {},
+    info: EMPTY_MODEL_INFO,
   })
   const [busy, setBusy] = useState(false)
   const [editing, setEditing] = useState<EditState | null>(null)
@@ -502,6 +536,13 @@ export function Models() {
       toast.error('Prices must be non-negative numbers')
       return
     }
+    // An alias inherits its targets' limits and capabilities, so only a
+    // provider model sends any.
+    const info = form.kind === 'provider' ? fromModelInfoForm(form.info) : null
+    if (typeof info === 'string') {
+      toast.error(info)
+      return
+    }
     // An empty alias means "serve it under the upstream's own name".
     const alias = form.alias.trim() || form.upstream_name.trim()
     setBusy(true)
@@ -510,6 +551,7 @@ export function Models() {
         alias,
         ...routing(form),
         pricing: Object.keys(prices).length > 0 ? prices : undefined,
+        model_info: info ?? undefined,
       })
       toast.success(`Model "${alias}" bound`)
       setForm({
@@ -519,6 +561,7 @@ export function Models() {
         targets: [{ alias: '', weight: 1 }],
         strategy: 'failover',
         prices: {},
+        info: EMPTY_MODEL_INFO,
       })
       models.reload()
     } catch (err) {
@@ -544,12 +587,20 @@ export function Models() {
       toast.error('Prices must be non-negative numbers')
       return
     }
+    const info = editing.kind === 'provider' ? fromModelInfoForm(editing.info) : null
+    if (typeof info === 'string') {
+      toast.error(info)
+      return
+    }
     try {
       await api.patch(`/admin/v1/models/${encodeURIComponent(editing.original)}`, {
         alias: editing.alias.trim(),
         // An empty target turns an alias back into its own binding, which is
-        // why the provider fields ride along.
-        ...(editing.kind === 'alias' ? routing(editing) : { target: '', ...routing(editing) }),
+        // why the provider fields ride along. A provider model sends its
+        // whole model_info: null clears what was declared.
+        ...(editing.kind === 'alias'
+          ? routing(editing)
+          : { target: '', ...routing(editing), model_info: info }),
         pricing: prices,
       })
       toast.success(
@@ -612,7 +663,7 @@ export function Models() {
             names are globally unique and serve as soon as they exist (disable
             the provider to take its models offline). It either points at a
             provider's model, or at another model already bound, in which case
-            it inherits that one's provider, capabilities and prices. Prices
+            it inherits that one's provider, capabilities, limits and prices. Prices
             are per million units: a unit left blank records usage as unpriced
             rather than free.
           </CardDescription>
@@ -679,15 +730,22 @@ export function Models() {
                 inherited={form.kind === 'alias'}
               />
             </div>
+            {form.kind === 'provider' && (
+              <ModelInfoFields
+                id="new-info"
+                value={form.info}
+                onChange={(info) => setForm(withInfo(form, info))}
+              />
+            )}
             <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
               {form.kind === 'provider' ? (
                 <CapabilityChecks
                   value={form.capabilities}
-                  onChange={(caps) => setForm({ ...form, capabilities: caps })}
+                  onChange={(caps) => setForm(withCapabilities(form, caps))}
                 />
               ) : (
                 <span className="text-sm text-muted-foreground">
-                  Capabilities are inherited from the model it points at.
+                  Capabilities and limits are inherited from the model it points at.
                 </span>
               )}
               <Button
@@ -813,17 +871,22 @@ export function Models() {
                               inherited={editing.kind === 'alias'}
                             />
                           </div>
+                          {editing.kind === 'provider' && (
+                            <ModelInfoFields
+                              id="edit-info"
+                              value={editing.info}
+                              onChange={(info) => setEditing(withInfo(editing, info))}
+                            />
+                          )}
                           <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
                             {editing.kind === 'provider' ? (
                               <CapabilityChecks
                                 value={editing.capabilities}
-                                onChange={(caps) =>
-                                  setEditing({ ...editing, capabilities: caps })
-                                }
+                                onChange={(caps) => setEditing(withCapabilities(editing, caps))}
                               />
                             ) : (
                               <span className="text-sm text-muted-foreground">
-                                Capabilities are inherited from the model it points at.
+                                Capabilities and limits are inherited from the model it points at.
                               </span>
                             )}
                             <div className="flex items-center gap-2">
@@ -896,6 +959,11 @@ export function Models() {
                             </Badge>
                           ))}
                         </div>
+                        {m.model_info && (
+                          <div className="mt-1 text-xs text-muted-foreground">
+                            {modelInfoSummary(m.model_info).join(' · ')}
+                          </div>
+                        )}
                       </TableCell>
                       <TableCell className="text-sm">
                         <PriceSummary model={m} />
@@ -930,6 +998,7 @@ export function Models() {
                               // Inherited prices show as blank so saving
                               // keeps inheriting; a typed value overrides.
                               prices: m.pricing_inherited ? {} : toPriceForm(m.pricing),
+                              info: toModelInfoForm(m.model_info),
                             })
                           }
                         >

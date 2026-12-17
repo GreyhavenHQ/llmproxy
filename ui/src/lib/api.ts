@@ -170,6 +170,28 @@ export interface AliasTarget {
   weight: number
 }
 
+// What an admin declared about a model for clients to read: limits and the
+// capabilities a coding client asks about. A missing key means "not declared",
+// which is different from false or zero. The proxy enforces none of it.
+export interface ModelInfo {
+  limit?: { context?: number; input?: number; output?: number }
+  capabilities?: {
+    tools?: boolean
+    temperature?: boolean
+    reasoning?: {
+      supported: boolean
+      toggle?: boolean
+      effort?: string[]
+      budget?: { min?: number; max?: number }
+    }
+    input?: string[]
+    output?: string[]
+    freeform?: string[]
+  }
+  family?: string
+  release_date?: string
+}
+
 export interface Model {
   alias: string
   // provider, upstream_name and capabilities are always the resolved ones:
@@ -193,6 +215,9 @@ export interface Model {
   // Hidden keeps the model out of the caller-facing list. It still answers
   // calls, and hiding one model says nothing about the aliases pointing at it.
   hidden: boolean
+  // Resolved like capabilities: an alias reports its target's, or what holds
+  // for every target when it has several. Null when nothing is declared.
+  model_info: ModelInfo | null
 }
 
 // One time bucket of the usage series. cost is null when nothing in the
@@ -223,6 +248,7 @@ export interface CatalogModel {
   // Only ever true on a list fetched with include_hidden=1; the plain list
   // leaves hidden models out.
   hidden: boolean
+  model_info: ModelInfo | null
 }
 
 export interface DiscoveredModel {
