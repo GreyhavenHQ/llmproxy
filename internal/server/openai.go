@@ -57,7 +57,7 @@ func (s *Server) handleListModels(w http.ResponseWriter, r *http.Request) {
 		if t, err := time.Parse("2006-01-02T15:04:05.000000Z", b.CreatedAt); err == nil {
 			created = t.Unix()
 		}
-		// capabilities and alias_of are extensions to the OpenAI shape:
+		// capabilities, alias_of and model_info are extensions to the OpenAI shape:
 		// curated catalog metadata, no credentials, ignored by clients that
 		// only read id.
 		var aliasOf, targets, strategy any
@@ -81,6 +81,7 @@ func (s *Server) handleListModels(w http.ResponseWriter, r *http.Request) {
 			"targets":      targets,
 			"strategy":     strategy,
 			"hidden":       b.Hidden,
+			"model_info":   b.ModelInfo,
 		}
 		// Prices are what the proxy bills this model at, per million units, so
 		// a client can show a request's cost without a second call. Units with
