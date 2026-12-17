@@ -95,7 +95,8 @@ CREATE TABLE IF NOT EXISTS model_binding (
     created_at TEXT NOT NULL,
     target_id TEXT REFERENCES model_binding(id),
     hidden INTEGER NOT NULL DEFAULT 0,
-    strategy TEXT NOT NULL DEFAULT ''
+    strategy TEXT NOT NULL DEFAULT '',
+    model_info TEXT
 );
 CREATE TABLE IF NOT EXISTS model_binding_target (
     binding_id TEXT NOT NULL REFERENCES model_binding(id),
