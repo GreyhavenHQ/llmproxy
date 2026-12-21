@@ -21,6 +21,7 @@ import { addBuckets, floorBucket, RANGES } from '@/lib/timerange'
 import { useAsync } from '@/lib/useAsync'
 import { useQueryParam } from '@/lib/useQueryParam'
 import { strategyLabel } from '@/lib/strategies'
+import { modelInfoSummary } from '@/components/ModelInfoFields'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -206,6 +207,7 @@ export function ModelsCatalog() {
                 <TableRow>
                   <SortHead label="Model" sortKey="name" active={sort === 'name'} onSort={setSort} />
                   <TableHead>Capabilities</TableHead>
+                  <TableHead className="text-right">Context</TableHead>
                   <SortHead
                     label="Requests"
                     sortKey="requests"
@@ -232,7 +234,7 @@ export function ModelsCatalog() {
               <TableBody>
                 {rows.length === 0 && (
                   <TableRow>
-                    <TableCell colSpan={5} className="text-muted-foreground">
+                    <TableCell colSpan={6} className="text-muted-foreground">
                       No models available yet.
                     </TableCell>
                   </TableRow>
@@ -265,7 +267,28 @@ export function ModelsCatalog() {
                             {c}
                           </Badge>
                         ))}
+                        {/* Declared by an admin, not gating anything: outlined to
+                            tell them from the endpoint capabilities. */}
+                        {modelInfoSummary(r.model.model_info)
+                          .filter((label) => !/ (context|output)$/.test(label))
+                          .map((label) => (
+                            <Badge key={label} variant="outline">
+                              {label}
+                            </Badge>
+                          ))}
                       </div>
+                    </TableCell>
+                    <TableCell
+                      className="text-right tabular-nums"
+                      title={
+                        r.model.model_info?.limit?.context !== undefined
+                          ? `${formatTokens(r.model.model_info.limit.context)} tokens`
+                          : undefined
+                      }
+                    >
+                      {r.model.model_info?.limit?.context !== undefined
+                        ? formatCompact(r.model.model_info.limit.context)
+                        : ''}
                     </TableCell>
                     <TableCell className="text-right tabular-nums">
                       {r.requests ? formatCompact(r.requests) : ''}

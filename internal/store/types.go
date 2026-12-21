@@ -102,6 +102,9 @@ type ModelBinding struct {
 	// Targets lists an alias's targets in order, empty for a direct binding.
 	// On write, two or more targets use the target table, one sets TargetID.
 	Targets []BindingTarget
+	// ModelInfo is the resolved declared metadata: the row's own, its
+	// target's, or the merge over several targets. Nil when undeclared.
+	ModelInfo *ModelInfo
 }
 
 type BindingTarget struct {

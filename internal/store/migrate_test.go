@@ -57,6 +57,10 @@ func TestMigrateUpgradesLegacyDump(t *testing.T) {
 			id TEXT PRIMARY KEY, principal_id TEXT NOT NULL, key_hash TEXT NOT NULL,
 			label TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
 			last_used_at TEXT, revoked_at TEXT)`,
+		`CREATE TABLE model_binding (
+			id TEXT PRIMARY KEY, alias TEXT NOT NULL UNIQUE, provider_id TEXT NOT NULL,
+			upstream_name TEXT NOT NULL, capability_set TEXT NOT NULL DEFAULT 'chat,chat_stream',
+			origin TEXT NOT NULL DEFAULT 'declared', discovered_at TEXT, created_at TEXT NOT NULL)`,
 		`INSERT INTO api_key (id, principal_id, key_hash, created_at, revoked_at) VALUES ('k1','p','h1','t', NULL)`,
 		`INSERT INTO api_key (id, principal_id, key_hash, created_at, revoked_at) VALUES ('k2','p','h2','t', 't')`,
 	}
@@ -83,6 +87,10 @@ func TestMigrateUpgradesLegacyDump(t *testing.T) {
 		if !ok {
 			t.Fatalf("usage_event.%s was not added", col)
 		}
+	}
+
+	if ok, err := st.columnExists(ctx, tx, "model_binding", "model_info"); err != nil || !ok {
+		t.Fatalf("model_binding.model_info was not added: %v", err)
 	}
 
 	var n int

@@ -124,6 +124,7 @@ var migrations = []migration{
 		}
 		return nil
 	}},
+	addColumn("016_model_binding_model_info", "model_binding", "model_info", "TEXT"),
 }
 
 // migrationLockKey names the Postgres advisory lock that serialises

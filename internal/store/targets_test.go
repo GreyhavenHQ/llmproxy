@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"testing"
 
 	"github.com/greyhavenhq/llmproxy/internal/store"
@@ -260,5 +261,90 @@ func TestRequestCountsExcludeFailedOver(t *testing.T) {
 	errs, err := st.ErrorSeries(ctx, store.UsageFilter{}, store.GranularityDay)
 	if err != nil || len(errs) != 1 || errs[0].Requests != 2 {
 		t.Fatalf("error series = %+v %v", errs, err)
+	}
+}
+
+func setInfo(t *testing.T, st *store.Store, b *store.ModelBinding, raw string) {
+	t.Helper()
+	info, err := store.ParseModelInfo([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.ModelInfo = info
+	if err := st.UpdateBinding(context.Background(), b, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func infoString(t *testing.T, b *store.ModelBinding) string {
+	t.Helper()
+	out, err := json.Marshal(b.ModelInfo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(out)
+}
+
+func TestModelInfoRoundTripAndAliasInheritance(t *testing.T) {
+	ctx := context.Background()
+	f := newTargetFixture(t)
+	if got := infoString(t, f.alias(t, "a")); got != "null" {
+		t.Fatalf("undeclared info = %s, want null", got)
+	}
+	created := &store.ModelBinding{Alias: "c", ProviderID: f.pa.ID, UpstreamName: "up-c",
+		CapabilitySet: "chat", Origin: "declared"}
+	created.ModelInfo, _ = store.ParseModelInfo([]byte(`{"family": "qwen"}`))
+	if err := f.st.CreateBinding(ctx, created, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := infoString(t, f.alias(t, "c")); got != `{"family":"qwen"}` {
+		t.Fatalf("created info = %s", got)
+	}
+
+	const a = `{"limit":{"context":200000,"output":8000},"capabilities":{"tools":true,"input":["text","image"]}}`
+	setInfo(t, f.st, f.a, a)
+	if got := infoString(t, f.alias(t, "a")); got != a {
+		t.Fatalf("info = %s", got)
+	}
+
+	one := &store.ModelBinding{Alias: "one", Origin: "declared", Targets: []store.BindingTarget{{ID: f.a.ID}}}
+	one.ModelInfo, _ = store.ParseModelInfo([]byte(`{"family": "ignored"}`))
+	if err := f.st.CreateBinding(ctx, one, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := infoString(t, f.alias(t, "one")); got != a {
+		t.Fatalf("single-target alias info = %s, want the target's", got)
+	}
+
+	several := &store.ModelBinding{Alias: "several", Origin: "declared",
+		Targets: []store.BindingTarget{{ID: f.a.ID}, {ID: f.b.ID}}}
+	if err := f.st.CreateBinding(ctx, several, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := infoString(t, f.alias(t, "several")); got != "null" {
+		t.Fatalf("merge with an undeclared target = %s, want null", got)
+	}
+	setInfo(t, f.st, f.b, `{"limit":{"context":100000,"output":16000},"capabilities":{"tools":true,"input":["text"]}}`)
+	const merged = `{"limit":{"context":100000,"output":8000},"capabilities":{"tools":true,"input":["text"]}}`
+	if got := infoString(t, f.alias(t, "several")); got != merged {
+		t.Fatalf("merged info = %s", got)
+	}
+	list, err := f.st.ListServableBindings(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"a": a, "one": a, "several": merged}
+	for i := range list {
+		if w, ok := want[list[i].Alias]; ok && infoString(t, &list[i]) != w {
+			t.Fatalf("listed %s info = %s", list[i].Alias, infoString(t, &list[i]))
+		}
+	}
+
+	setInfo(t, f.st, f.a, `null`)
+	if got := infoString(t, f.alias(t, "a")); got != "null" {
+		t.Fatalf("cleared info = %s", got)
+	}
+	if got := infoString(t, f.alias(t, "one")); got != "null" {
+		t.Fatalf("alias of a cleared target = %s", got)
 	}
 }

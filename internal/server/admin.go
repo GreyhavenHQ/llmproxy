@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/http"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -438,9 +439,10 @@ func modelView(b *store.ModelBinding, idx *pricing.Index) map[string]any {
 		"hidden":            b.Hidden,
 		"targets":           targetViews(b.Targets),
 		"strategy":          nil,
+		"model_info":        b.ModelInfo,
 	}
-	// provider, upstream_name and capabilities are the resolved ones either
-	// way; target says where they came from.
+	// provider, upstream_name, capabilities and model_info are the resolved
+	// ones either way; target says where they came from.
 	if b.TargetAlias != "" {
 		view["target"] = b.TargetAlias
 	}
@@ -589,6 +591,44 @@ func normalizeCapabilities(caps []string) (string, *apierr.ProxyError) {
 	return strings.Join(unique, ","), nil
 }
 
+// parseModelInfo validates a model_info body field; given is false when the
+// field was absent, and a nil info with given set clears it.
+func parseModelInfo(raw json.RawMessage) (info *store.ModelInfo, given bool, perr *apierr.ProxyError) {
+	if raw == nil {
+		return nil, false, nil
+	}
+	info, err := store.ParseModelInfo(raw)
+	if err != nil {
+		return nil, true, apierr.Newf(400, "invalid_model_info", "%s", err)
+	}
+	return info, true, nil
+}
+
+// syncVision keeps the vision capability equal to "image is a declared input
+// modality". Capabilities the caller spelled out are not rewritten: a
+// disagreement there is an error.
+func syncVision(capabilitySet string, explicit bool, info *store.ModelInfo) (string, *apierr.ProxyError) {
+	input := info.InputModalities()
+	if input == nil {
+		return capabilitySet, nil
+	}
+	image := slices.Contains(input, "image")
+	caps := splitCapabilitySet(capabilitySet)
+	if slices.Contains(caps, "vision") == image {
+		return capabilitySet, nil
+	}
+	if explicit {
+		return "", apierr.New(400, "invalid_model_info",
+			"capabilities must list 'vision' exactly when model_info.capabilities.input contains 'image'")
+	}
+	if image {
+		caps = append(caps, "vision")
+	} else {
+		caps = slices.DeleteFunc(caps, func(c string) bool { return c == "vision" })
+	}
+	return normalizeCapabilities(caps)
+}
+
 func (s *Server) handleModelCreate(w http.ResponseWriter, r *http.Request, auth *Auth) {
 	body := struct {
 		Alias        string              `json:"alias"`
@@ -601,8 +641,18 @@ func (s *Server) handleModelCreate(w http.ResponseWriter, r *http.Request, auth 
 		Origin       string              `json:"origin"`
 		Pricing      map[string]*float64 `json:"pricing"`
 		Hidden       bool                `json:"hidden"`
-	}{Capabilities: []string{"chat", "chat_stream"}, Origin: "declared"}
+		ModelInfo    json.RawMessage     `json:"model_info"`
+	}{Origin: "declared"}
 	if perr := readJSONBody(r, 1<<20, &body); perr != nil {
+		writeProxyError(w, perr)
+		return
+	}
+	capabilitiesGiven := body.Capabilities != nil
+	if !capabilitiesGiven {
+		body.Capabilities = []string{"chat", "chat_stream"}
+	}
+	info, infoGiven, perr := parseModelInfo(body.ModelInfo)
+	if perr != nil {
 		writeProxyError(w, perr)
 		return
 	}
@@ -625,6 +675,11 @@ func (s *Server) handleModelCreate(w http.ResponseWriter, r *http.Request, auth 
 		if alias == "" {
 			writeProxyError(w, apierr.New(400, "invalid_alias",
 				"an alias for another model needs its own name"))
+			return
+		}
+		if infoGiven {
+			writeProxyError(w, apierr.New(400, "invalid_target",
+				"an alias inherits model_info from its targets; set it on those"))
 			return
 		}
 	} else if body.Strategy != "" {
@@ -676,10 +731,14 @@ func (s *Server) handleModelCreate(w http.ResponseWriter, r *http.Request, auth 
 		binding.Strategy = strategy
 	} else {
 		capabilitySet, perr := normalizeCapabilities(body.Capabilities)
+		if perr == nil {
+			capabilitySet, perr = syncVision(capabilitySet, capabilitiesGiven, info)
+		}
 		if perr != nil {
 			writeProxyError(w, perr)
 			return
 		}
+		binding.ModelInfo = info
 		provider, err := s.store.GetProviderByName(r.Context(), body.Provider)
 		if err != nil {
 			internalErr(w, "failed to load provider")
@@ -757,6 +816,7 @@ func (s *Server) handleModelPatch(w http.ResponseWriter, r *http.Request, auth *
 		Strategy     *string             `json:"strategy"`
 		Pricing      map[string]*float64 `json:"pricing"`
 		Hidden       *bool               `json:"hidden"`
+		ModelInfo    json.RawMessage     `json:"model_info"`
 	}
 	if perr := readJSONBody(r, 1<<20, &body); perr != nil {
 		writeProxyError(w, perr)
@@ -767,6 +827,11 @@ func (s *Server) handleModelPatch(w http.ResponseWriter, r *http.Request, auth *
 		return
 	}
 	prices, perr := parsePricing(body.Pricing)
+	if perr != nil {
+		writeProxyError(w, perr)
+		return
+	}
+	info, infoGiven, perr := parseModelInfo(body.ModelInfo)
 	if perr != nil {
 		writeProxyError(w, perr)
 		return
@@ -825,15 +890,26 @@ func (s *Server) handleModelPatch(w http.ResponseWriter, r *http.Request, auth *
 	if len(binding.Targets) > 0 {
 		// An alias owns nothing but its name and its price; the rest is the
 		// targets' and would silently do nothing.
-		if body.Capabilities != nil || body.UpstreamName != nil || body.Provider != nil {
+		if body.Capabilities != nil || body.UpstreamName != nil || body.Provider != nil || infoGiven {
 			writeProxyError(w, apierr.Newf(400, "invalid_target",
-				"'%s' is an alias for %s and inherits its provider, model and capabilities; "+
+				"'%s' is an alias for %s and inherits its provider, model, capabilities and model_info; "+
 					"edit that one, or clear the target first", binding.Alias, targetNames(binding.Targets)))
 			return
 		}
 	} else {
 		if body.Capabilities != nil {
 			capabilitySet, perr := normalizeCapabilities(*body.Capabilities)
+			if perr != nil {
+				writeProxyError(w, perr)
+				return
+			}
+			binding.CapabilitySet = capabilitySet
+		}
+		if infoGiven {
+			binding.ModelInfo = info
+		}
+		if infoGiven || body.Capabilities != nil {
+			capabilitySet, perr := syncVision(binding.CapabilitySet, body.Capabilities != nil, binding.ModelInfo)
 			if perr != nil {
 				writeProxyError(w, perr)
 				return

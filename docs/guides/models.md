@@ -77,6 +77,7 @@ The binding serves callers as soon as it exists.
 | `provider` | yes | Registered provider name (unless `target` is given) |
 | `upstream_name` | yes | Model name as the upstream knows it (unless `target` is given) |
 | `capabilities` | no | Defaults to `["chat", "chat_stream"]` |
+| `model_info` | no | Context window and client-facing capabilities. See [Declare limits and capabilities](#declare-limits-and-capabilities) |
 | `pricing` | no | Price per million units. See [pricing.md](pricing.md) |
 | `target` | no | Another model to point at instead of a provider. See below |
 
@@ -99,6 +100,121 @@ upstream 404.
 | `vision` | Nothing. Declarative only: it tells callers the model reads image parts |
 
 An embeddings model is `"capabilities": ["embeddings"]`.
+
+## Declare limits and capabilities
+
+`model_info` tells a client what a model can take and do: its context window
+and the capabilities a coding client such as opencode reads. Send it when you
+bind a model, or add it later:
+
+```bash
+curl -s -X PATCH $P/admin/v1/models/qwen-72b -H "authorization: Bearer $ADMIN" \
+  -H 'content-type: application/json' -d '{
+    "model_info": {
+      "limit": {"context": 131072, "output": 16384},
+      "capabilities": {
+        "tools": true,
+        "temperature": true,
+        "reasoning": {"supported": false},
+        "input": ["text", "image"],
+        "output": ["text"]
+      },
+      "family": "qwen",
+      "release_date": "2025-01-27"
+    }
+  }'
+```
+
+```json
+{
+  "alias": "qwen-72b",
+  "provider": "vllm-1",
+  "upstream_name": "Qwen/Qwen2.5-VL-72B-Instruct",
+  "capabilities": ["chat", "chat_stream", "vision"],
+  "model_info": {
+    "limit": {"context": 131072, "output": 16384},
+    "capabilities": {
+      "tools": true,
+      "temperature": true,
+      "reasoning": {"supported": false},
+      "input": ["text", "image"],
+      "output": ["text"]
+    },
+    "family": "qwen",
+    "release_date": "2025-01-27"
+  },
+  "origin": "declared",
+  "created_at": "2026-07-29T09:16:12.007843Z",
+  "pricing": {"input_tokens": 0.4, "output_tokens": 1.2},
+  "pricing_inherited": false
+}
+```
+
+Callers read it from the public model list, with no API key:
+
+```bash
+curl -s $P/v1/models
+```
+
+```json
+{
+  "object": "list",
+  "data": [
+    {
+      "id": "qwen-72b",
+      "object": "model",
+      "owned_by": "vllm-1",
+      "capabilities": ["chat", "chat_stream", "vision"],
+      "model_info": {
+        "limit": {"context": 131072, "output": 16384},
+        "capabilities": {
+          "tools": true,
+          "temperature": true,
+          "reasoning": {"supported": false},
+          "input": ["text", "image"],
+          "output": ["text"]
+        },
+        "family": "qwen",
+        "release_date": "2025-01-27"
+      }
+    }
+  ]
+}
+```
+
+Every key is optional. A key you leave out is not declared, which is not the
+same as `false` or `0`: a model with nothing declared reports
+`"model_info": null`, and a client should then keep its own defaults.
+
+| Key | Value |
+|---|---|
+| `limit.context` | Context window in tokens, a positive integer |
+| `limit.input` | Largest input in tokens. Must not exceed `limit.context` |
+| `limit.output` | Largest output in tokens |
+| `capabilities.tools` | `true` or `false`: the model takes tool calls |
+| `capabilities.temperature` | `true` or `false`: the model accepts `temperature` |
+| `capabilities.reasoning` | `{"supported": false}`, or `{"supported": true}` with optional `toggle` (reasoning can be switched off), `effort` (the accepted levels, such as `["low", "high"]`, at most 16 identifiers of at most 32 characters) and `budget` (`{"min", "max"}` in tokens) |
+| `capabilities.input`, `capabilities.output` | Modalities, from `text`, `image`, `audio`, `video`, `pdf`. An empty list is the same as leaving the key out |
+| `capabilities.freeform` | Freeform tool input formats, from `text`, `regex`, `lark` |
+| `family` | Model family, at most 100 characters |
+| `release_date` | `YYYY-MM` or `YYYY-MM-DD` |
+
+- The proxy stores and reports these values and enforces none of them: a
+  request over the declared context window is still forwarded.
+- An unknown key, or a value outside the table, is 400 `invalid_model_info`.
+- In a `PATCH`, `model_info` replaces the whole object. `null` or `{}` clears
+  it. Leave the key out to keep what is stored.
+- Declaring `capabilities.input` sets the `vision` capability to match: on
+  when the list contains `image`, off when it does not. A call that sends
+  `capabilities` disagreeing with the declared input is 400
+  `invalid_model_info`.
+- A name that points at another model reports that model's `model_info`.
+  Sending `model_info` to it is 400 `invalid_target`: set it on the target.
+- A name with several targets reports what holds for all of them: the lowest
+  of each limit, `true` only when every target says `true`, `false` when any
+  says `false`, the modalities and effort levels common to all, and `family`
+  or `release_date` only when all agree. A value one target leaves undeclared
+  is undeclared for the name, except that one target's `false` is enough.
 
 ## Point a name at another model
 
@@ -205,8 +321,8 @@ name listed twice is 400 `invalid_target`.
 ## Edit a model
 
 `PATCH /admin/v1/models/{alias}` takes any of `alias`, `provider`,
-`capabilities`, `upstream_name`, `target`, `targets`, `strategy`, `pricing`
-and `hidden`. `targets` replaces the whole list, and `strategy` alone keeps
+`capabilities`, `upstream_name`, `target`, `targets`, `strategy`, `pricing`,
+`model_info` and `hidden`. `targets` replaces the whole list, and `strategy` alone keeps
 the list. Everything
 is editable in place; nothing here needs deleting and recreating.
 
@@ -222,8 +338,8 @@ curl -s -X PATCH $P/admin/v1/models/qwen-72b -H "authorization: Bearer $ADMIN" \
   -d '{"alias": "acme/smart", "provider": "vllm-2"}'
 ```
 
-`capabilities` and `pricing` each replace the whole set when present: a unit
-left out of `pricing` has no price afterwards.
+`capabilities`, `pricing` and `model_info` each replace the whole set when
+present: a unit left out of `pricing` has no price afterwards.
 
 A rename keeps the row, so the model stays one thing across the change. Its
 prices follow the new name, names pointing at it keep pointing at it, and the

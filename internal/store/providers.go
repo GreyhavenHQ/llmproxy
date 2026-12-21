@@ -166,16 +166,18 @@ const bindingColumns = `b.id, b.alias, COALESCE(t.provider_id, b.provider_id),
 	COALESCE(t.upstream_name, b.upstream_name),
 	COALESCE(t.capability_set, b.capability_set),
 	b.origin, b.discovered_at, b.created_at, b.target_id, COALESCE(t.alias, ''), p.name,
-	b.hidden, b.strategy`
+	b.hidden, b.strategy,
+	CASE WHEN b.target_id IS NULL THEN b.model_info ELSE t.model_info END`
 
 func scanBinding(row interface{ Scan(...any) error }) (*ModelBinding, error) {
 	var b ModelBinding
 	// hidden is read off the row itself, not through the join: unlike routing,
 	// it is not inherited from an alias's target.
 	var hidden int64
+	var modelInfo sql.NullString
 	err := row.Scan(&b.ID, &b.Alias, &b.ProviderID, &b.UpstreamName,
 		&b.CapabilitySet, &b.Origin, &b.DiscoveredAt, &b.CreatedAt,
-		&b.TargetID, &b.TargetAlias, &b.ProviderName, &hidden, &b.Strategy)
+		&b.TargetID, &b.TargetAlias, &b.ProviderName, &hidden, &b.Strategy, &modelInfo)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
@@ -183,6 +185,7 @@ func scanBinding(row interface{ Scan(...any) error }) (*ModelBinding, error) {
 		return nil, err
 	}
 	b.Hidden = hidden != 0
+	b.ModelInfo = decodeModelInfo(modelInfo)
 	if b.TargetID.Valid {
 		b.Targets = []BindingTarget{{ID: b.TargetID.String, Alias: b.TargetAlias, Provider: b.ProviderName, Weight: 1}}
 	}
@@ -199,7 +202,8 @@ func targetsWhere(cond string) string {
 }
 
 // attachTargets fills Targets for aliases stored in the target table, and
-// their capabilities as the intersection over every target.
+// their capabilities as the intersection over every target, and their model
+// info as the merge over every target.
 func (s *Store) attachTargets(ctx context.Context, bindings []*ModelBinding) error {
 	multi := map[string]*ModelBinding{}
 	var ids []any
@@ -214,7 +218,7 @@ func (s *Store) attachTargets(ctx context.Context, bindings []*ModelBinding) err
 		return nil
 	}
 	rows, err := s.db.QueryContext(ctx, s.q(`
-		SELECT bt.binding_id, bt.target_id, t.alias, p.name, bt.weight, t.capability_set
+		SELECT bt.binding_id, bt.target_id, t.alias, p.name, bt.weight, t.capability_set, t.model_info
 		FROM model_binding_target bt JOIN model_binding t ON t.id = bt.target_id
 		JOIN provider p ON p.id = t.provider_id
 		WHERE bt.binding_id IN (`+placeholders(len(ids))+`)
@@ -224,13 +228,16 @@ func (s *Store) attachTargets(ctx context.Context, bindings []*ModelBinding) err
 	}
 	defer rows.Close()
 	caps := map[string]map[string]bool{}
+	infos := map[string][]*ModelInfo{}
 	for rows.Next() {
 		var bindingID, capabilitySet string
+		var modelInfo sql.NullString
 		var t BindingTarget
-		if err := rows.Scan(&bindingID, &t.ID, &t.Alias, &t.Provider, &t.Weight, &capabilitySet); err != nil {
+		if err := rows.Scan(&bindingID, &t.ID, &t.Alias, &t.Provider, &t.Weight, &capabilitySet, &modelInfo); err != nil {
 			return err
 		}
 		b := multi[bindingID]
+		infos[bindingID] = append(infos[bindingID], decodeModelInfo(modelInfo))
 		own := map[string]bool{}
 		for _, c := range strings.Split(capabilitySet, ",") {
 			own[c] = true
@@ -255,6 +262,9 @@ func (s *Store) attachTargets(ctx context.Context, bindings []*ModelBinding) err
 		}
 		sort.Strings(list)
 		multi[id].CapabilitySet = strings.Join(list, ",")
+	}
+	for id, b := range multi {
+		b.ModelInfo = MergeModelInfo(infos[id])
 	}
 	return rows.Err()
 }
@@ -383,11 +393,11 @@ func (s *Store) prepareTargets(ctx context.Context, tx *sql.Tx, b *ModelBinding)
 
 // ownRouting returns the columns a row stores for itself. An alias keeps none
 // of its own and reads everything through the join or the target table.
-func ownRouting(b *ModelBinding) (providerID, upstreamName, capabilitySet string) {
+func ownRouting(b *ModelBinding) (providerID, upstreamName, capabilitySet string, modelInfo sql.NullString) {
 	if b.TargetID.Valid || b.Strategy != "" {
-		return b.ProviderID, "", ""
+		return b.ProviderID, "", "", sql.NullString{}
 	}
-	return b.ProviderID, b.UpstreamName, b.CapabilitySet
+	return b.ProviderID, b.UpstreamName, b.CapabilitySet, encodeModelInfo(b.ModelInfo)
 }
 
 func (s *Store) writeTargetsTx(ctx context.Context, tx *sql.Tx, b *ModelBinding) error {
@@ -491,12 +501,12 @@ func (s *Store) CreateBinding(ctx context.Context, b *ModelBinding, audit *Audit
 	if err := s.prepareTargets(ctx, tx, b); err != nil {
 		return err
 	}
-	providerID, upstreamName, capabilitySet := ownRouting(b)
+	providerID, upstreamName, capabilitySet, modelInfo := ownRouting(b)
 	if _, err := tx.ExecContext(ctx, s.q(`
-		INSERT INTO model_binding (id, alias, provider_id, upstream_name, capability_set, origin, discovered_at, created_at, target_id, hidden, strategy)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+		INSERT INTO model_binding (id, alias, provider_id, upstream_name, capability_set, origin, discovered_at, created_at, target_id, hidden, strategy, model_info)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
 		b.ID, b.Alias, providerID, upstreamName,
-		capabilitySet, b.Origin, b.DiscoveredAt, b.CreatedAt, b.TargetID, boolInt(b.Hidden), b.Strategy); err != nil {
+		capabilitySet, b.Origin, b.DiscoveredAt, b.CreatedAt, b.TargetID, boolInt(b.Hidden), b.Strategy, modelInfo); err != nil {
 		return err
 	}
 	if err := s.writeTargetsTx(ctx, tx, b); err != nil {
@@ -517,11 +527,11 @@ func (s *Store) UpdateBinding(ctx context.Context, b *ModelBinding, audit *Audit
 	if err := s.prepareTargets(ctx, tx, b); err != nil {
 		return err
 	}
-	providerID, upstreamName, capabilitySet := ownRouting(b)
+	providerID, upstreamName, capabilitySet, modelInfo := ownRouting(b)
 	if _, err := tx.ExecContext(ctx, s.q(`
 		UPDATE model_binding SET alias = ?, provider_id = ?, upstream_name = ?, capability_set = ?,
-			target_id = ?, hidden = ?, strategy = ? WHERE id = ?`),
-		b.Alias, providerID, upstreamName, capabilitySet, b.TargetID, boolInt(b.Hidden), b.Strategy, b.ID); err != nil {
+			target_id = ?, hidden = ?, strategy = ?, model_info = ? WHERE id = ?`),
+		b.Alias, providerID, upstreamName, capabilitySet, b.TargetID, boolInt(b.Hidden), b.Strategy, modelInfo, b.ID); err != nil {
 		return err
 	}
 	if err := s.writeTargetsTx(ctx, tx, b); err != nil {
